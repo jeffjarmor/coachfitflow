@@ -9,8 +9,8 @@ import {
   checkoutCallbackAction,
   formatBillingInterval,
   formatBillingPrice,
-  getOnvoBankAction,
-  getOnvoBillingCheckout
+  getOnvoBillingCheckout,
+  isOnvoPaymentPendingVerification
 } from '../../../core/data/coach-billing.models';
 import {
   COACH_BILLING_WITHDRAWAL_LABELS,
@@ -51,9 +51,6 @@ const invoiceStatusLabels = {
 declare global {
   interface Window {
     onvo?: OnvoSdk;
-    ONVO?: (publishableKey: string) => {
-      handleNextAction(options: { paymentIntentId: string }): Promise<{ error?: unknown }>;
-    };
   }
 }
 
@@ -199,6 +196,10 @@ export class CoachBillingComponent implements OnInit {
     return this.state() === 'payment_pending' && !!getOnvoBillingCheckout(this.snapshot());
   }
 
+  get paymentPendingVerification(): boolean {
+    return isOnvoPaymentPendingVerification(this.snapshot());
+  }
+
   hasCurrentProAccess(): boolean {
     const snapshot = this.snapshot();
     return hasActiveIndependentPro(this.profile)
@@ -229,17 +230,17 @@ export class CoachBillingComponent implements OnInit {
       const updated = await this.billing.subscribe();
       this.snapshot.set(updated);
       this.localScenario.set(null);
+      const state = billingState(updated);
       if (updated.mode === 'simulator') {
         this.view.set('payment');
-      } else if (updated.subscription?.status === 'active' || updated.subscription?.status === 'trialing') {
+      } else if (state === 'active' || state === 'canceling') {
         this.view.set('confirmed');
         await this.refreshProfileForConfirmedServerState(updated);
-      } else if (updated.paymentPendingSettlement) {
-        this.view.set('confirming');
       } else if (getOnvoBillingCheckout(updated)) {
         this.goToPaymentRetry();
+      } else if (state === 'action_required') {
+        this.view.set('bank');
       } else {
-        this.error.set('La sesión de pago está pendiente. Consulta el estado del pago antes de volver a intentarlo.');
         this.view.set('confirming');
       }
     } catch (error: unknown) {
@@ -304,8 +305,7 @@ export class CoachBillingComponent implements OnInit {
       const updated = await this.billing.reconcile();
       this.snapshot.set(updated);
       const state = billingState(updated);
-      const confirmedPayment = updated.mode !== 'onvo_live' || !!updated.subscription?.paidThrough;
-      if (confirmedPayment && (state === 'active' || state === 'canceling')) {
+      if (state === 'active' || state === 'canceling') {
         this.view.set('confirmed');
         await this.refreshProfileForConfirmedServerState(updated);
       } else if (state === 'action_required') {
@@ -338,30 +338,6 @@ export class CoachBillingComponent implements OnInit {
     this.error.set('');
     this.view.set('payment');
     if (!this.isSimulator) setTimeout(() => { void this.mountOnvoCheckout(); }, 0);
-  }
-
-  get onvoBankAction() {
-    return getOnvoBankAction(this.snapshot());
-  }
-
-  async continueBankVerification(): Promise<void> {
-    const action = this.onvoBankAction;
-    if (this.busy() || this.view() !== 'bank' || !action) return;
-    this.busy.set(true);
-    this.error.set('');
-    try {
-      await this.loadOnvoScript('3ds');
-      if (this.view() !== 'bank' || this.onvoBankAction?.paymentIntentId !== action.paymentIntentId) return;
-      if (!window.ONVO) throw new Error('ONVO 3DS unavailable');
-      const result = await window.ONVO(action.publishableKey).handleNextAction({ paymentIntentId: action.paymentIntentId });
-      if (result.error) throw new Error('ONVO 3DS did not complete');
-    } catch {
-      this.error.set('No se completó la verificación bancaria. Podés consultar el estado del pago o retomar la verificación.');
-      return;
-    } finally {
-      this.busy.set(false);
-    }
-    await this.reconcile();
   }
 
   get bankActionUrl(): string | null {
@@ -494,7 +470,9 @@ export class CoachBillingComponent implements OnInit {
       case 'canceled': return 'Cancelada';
       case 'past_due': return 'Pago fallido';
       case 'action_required': return 'Acción requerida';
-      case 'payment_pending': return this.snapshot()?.paymentPendingSettlement ? 'Pago recibido' : 'Pago pendiente';
+      case 'payment_pending':
+        if (this.snapshot()?.paymentPendingSettlement) return 'Pago recibido';
+        return this.paymentPendingVerification ? 'Verificación pendiente' : 'Pago pendiente';
       default: return 'Cargando';
     }
   }
@@ -515,9 +493,10 @@ export class CoachBillingComponent implements OnInit {
         ? 'No pudimos confirmar el último pago. Consultá su estado o escribinos si necesitás actualizar el método de pago.'
         : 'No pudimos confirmar el último pago. Actualiza el método de pago y vuelve a consultar el estado.';
       case 'action_required': return 'Completa la verificación de tu banco y vuelve aquí para consultar el estado del pago.';
-      case 'payment_pending': return this.snapshot()?.paymentPendingSettlement
-        ? 'ONVO recibió el pago. Pro se activará cuando ONVO aplique el cobro a tu suscripción.'
-        : 'Estamos verificando tu pago. Tu plan se actualizará cuando lo confirmemos.';
+      case 'payment_pending':
+        if (this.snapshot()?.paymentPendingSettlement) return 'ONVO recibió el pago. Pro se activará cuando ONVO aplique el cobro a tu suscripción.';
+        if (this.paymentPendingVerification) return 'La verificación del pago está pendiente. Consulta su estado antes de intentar pagar de nuevo.';
+        return 'Estamos verificando tu pago. Tu plan se actualizará cuando lo confirmemos.';
       default: return '';
     }
   }
@@ -591,9 +570,9 @@ export class CoachBillingComponent implements OnInit {
     }
   }
 
-  private loadOnvoScript(kind: 'checkout' | '3ds' = 'checkout'): Promise<void> {
-    if (kind === 'checkout' ? window.onvo : window.ONVO) return Promise.resolve();
-    const current = document.querySelector<HTMLScriptElement>(`script[data-coach-onvo-sdk="${kind}"]`);
+  private loadOnvoScript(): Promise<void> {
+    if (window.onvo) return Promise.resolve();
+    const current = document.querySelector<HTMLScriptElement>('script[data-coach-onvo-sdk="checkout"]');
     if (current?.dataset['loaded'] === 'true') return Promise.resolve();
     if (current?.dataset['loading'] === 'true') {
       return new Promise((resolve, reject) => {
@@ -603,9 +582,9 @@ export class CoachBillingComponent implements OnInit {
     }
     return new Promise((resolve, reject) => {
       const script = current || document.createElement('script');
-      script.src = kind === 'checkout' ? 'https://sdk.onvopay.com/sdk.js' : 'https://js.onvopay.com/v1/';
+      script.src = 'https://sdk.onvopay.com/sdk.js';
       script.async = true;
-      script.dataset['coachOnvoSdk'] = kind;
+      script.dataset['coachOnvoSdk'] = 'checkout';
       script.dataset['loading'] = 'true';
       script.addEventListener('load', () => {
         script.dataset['loading'] = 'false';

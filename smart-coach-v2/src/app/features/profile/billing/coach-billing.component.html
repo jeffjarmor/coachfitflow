@@ -65,7 +65,7 @@
             </details>
           } @else if (canResumeCheckout) {
             <button class="btn btn-primary plan-cta" type="button" (click)="reconcile(true)" [disabled]="busy()">{{ busy() ? 'Verificando…' : 'Continuar al pago' }}</button>
-          } @else if (snapshot()!.paymentPendingSettlement) {
+          } @else if (state() === 'payment_pending' || state() === 'action_required') {
             <button class="btn btn-primary plan-cta" type="button" (click)="reconcile()" [disabled]="busy()">{{ busy() ? 'Verificando…' : 'Verificar estado del pago' }}</button>
           }
         </section>
@@ -210,9 +210,7 @@
         <h4>Completa la verificación de tu banco</h4>
         <p>Sigue las instrucciones de tu banco y vuelve aquí para consultar el estado del pago.</p>
         <p class="quiet-copy">Después de la verificación bancaria, el pago sigue pendiente hasta recibir la confirmación.</p>
-        @if (onvoBankAction) {
-          <button class="billing-button primary" type="button" (click)="continueBankVerification()" [disabled]="busy()">{{ busy() ? 'Verificando…' : 'Continuar a la verificación bancaria' }}</button>
-        } @else if (bankActionUrl) {
+        @if (bankActionUrl) {
           <a class="billing-button primary button-link" [href]="bankActionUrl" target="_blank" rel="noopener noreferrer">Continuar a la verificación bancaria</a>
         }
         @if (isSimulator) {
@@ -228,17 +226,30 @@
     @if (view() === 'confirming') {
       <div class="flow-heading"><p class="eyebrow">PASO 3 · CONFIRMACIÓN</p><h3>Estamos confirmando tu pago</h3><p>Estamos verificando el resultado del pago para actualizar tu acceso a Pro.</p></div>
       <article class="billing-card state-card">
-        @if (snapshot()?.paymentPendingSettlement) {
+        @if (canResumeCheckout) {
+          <span class="status-pill" data-state="pending">Pago pendiente</span>
+          <h4>Puedes continuar con tu pago</h4>
+          <p>Vuelve al formulario seguro para completar el pago de esta suscripción.</p>
+        } @else if (snapshot()?.paymentPendingSettlement) {
           <span class="status-pill" data-state="pending">Pago recibido</span>
           <h4>Tu suscripción está pendiente de confirmación</h4>
           <p>{{ statusMessage() }}</p>
         } @else {
           <span class="status-pill" data-state="pending">Pendiente de confirmación</span>
           <h4>Tu pago está en revisión</h4>
-          <p>Tu suscripción se actualizará cuando se confirme el pago.</p>
-          <p class="quiet-copy">Espera a que termine la revisión antes de iniciar otro pago.</p>
+          <p>{{ statusMessage() }}</p>
         }
-        <button class="billing-button primary" type="button" (click)="reconcile()" [disabled]="busy()">{{ busy() ? 'Verificando…' : 'Verificar estado del pago' }}</button>
+        @if (paymentPendingVerification || snapshot()?.paymentPendingSettlement) {
+          <p class="billing-support">Puedes consultar el pago más tarde. Si sigue pendiente, <a [href]="contact.instagramUrl" target="_blank" rel="noopener noreferrer">contacta a soporte</a>.</p>
+        }
+        <div class="scenario-list">
+          @if (canResumeCheckout) {
+            <button class="billing-button primary" type="button" (click)="reconcile(true)" [disabled]="busy()">{{ busy() ? 'Verificando…' : 'Continuar al pago' }}</button>
+          } @else {
+            <button class="billing-button primary" type="button" (click)="reconcile()" [disabled]="busy()">{{ busy() ? 'Verificando…' : 'Verificar estado del pago' }}</button>
+          }
+          <button class="billing-button secondary" type="button" (click)="backToOverview()" [disabled]="busy()">Volver a Facturación</button>
+        </div>
       </article>
     }
 

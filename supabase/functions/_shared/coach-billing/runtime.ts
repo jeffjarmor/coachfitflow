@@ -3,9 +3,14 @@ import type { OnvoSignedBillingEvent } from "./webhook.ts";
 
 type Json = Record<string, unknown>;
 type BillingMode = "simulator" | "onvo_test" | "onvo_live";
-type OnvoBankAction = { type: "onvo_3ds"; paymentIntentId: string };
-type OpenInvoicePayment = OnvoBankAction | { type: "pending_settlement" };
-type SnapshotPayment = { nextAction?: Json | null; paymentPendingSettlement?: boolean };
+type OpenInvoicePayment = "retryable" | "pending_verification" | "pending_settlement";
+type TerminalTestPayment = "replaceable" | "paid_access" | "pending_verification" | "pending_settlement";
+type SnapshotPayment = {
+  nextAction?: Json | null;
+  checkoutReady?: boolean;
+  paymentPendingVerification?: boolean;
+  paymentPendingSettlement?: boolean;
+};
 type Account = {
   coach_id: string;
   mode: BillingMode;
@@ -131,10 +136,10 @@ export function paymentIntentConfirmsInvoice(intent: Json, invoice: Json, accoun
     && paymentIntentCustomerMatches(intent, account)
     && intent.currency === invoice.currency
     && amount !== null && amount === invoice.total
+    && (intent.receivedAmount == null || intent.receivedAmount === invoice.total)
     && (account.mode !== "onvo_live" || (
       amount > 0 &&
-      (intent.captureMethod === "automatic" || intent.captureMethod == null) &&
-      (intent.receivedAmount == null || intent.receivedAmount === invoice.total)
+      (intent.captureMethod === "automatic" || intent.captureMethod == null)
     ));
 }
 
@@ -373,6 +378,7 @@ export function createRuntimeDependencies(
       configured: true,
       publicKey: mode === "simulator" ? null : publishableKey,
       ...(isLive ? { canSubscribe: checkoutAllowed } : {}),
+      ...(payment?.paymentPendingVerification ? { paymentPendingVerification: true } : {}),
       ...(payment?.paymentPendingSettlement ? { paymentPendingSettlement: true } : {}),
       nextAction: payment?.nextAction ?? null,
       plan: actualPlan,
@@ -405,7 +411,8 @@ export function createRuntimeDependencies(
         periodStart: invoice.period_start,
         periodEnd: invoice.period_end,
       })),
-      checkout: mode !== "simulator" && checkoutAllowed && !payment?.paymentPendingSettlement && account?.subscription_id && account.customer_id
+      checkout: mode !== "simulator" && checkoutAllowed && payment?.checkoutReady && account?.subscription_id && account.customer_id
+          && !hasActiveLegacyPaidAccess("paid", account.paid_through)
           && account.subscription_status === "incomplete" ? {
             subscriptionId: account.subscription_id,
             customerId: account.customer_id,
@@ -504,28 +511,78 @@ export function createRuntimeDependencies(
     });
   }
 
-  async function inspectOpenInvoicePayment(account: Account, invoices: Json[]): Promise<OpenInvoicePayment | null> {
-    if (invoices.length !== 1) return null;
-    const invoice = invoices[0];
+  async function getLinkedInvoiceIntent(account: Account, invoice: Json): Promise<Json | null> {
     const invoiceId = providerId(invoice.id);
     const paymentIntentId = providerId(invoice.paymentIntentId);
     const amount = minorAmount(invoice.total);
-    if (!invoiceId || !paymentIntentId || invoice.status !== "open" || amount === null || amount <= 0 ||
-      amount !== account.plan_amount || !account.plan_currency || invoice.currency !== account.plan_currency) return null;
+    if (!invoiceMatchesSubscription(invoice, account) || !invoiceId || !paymentIntentId ||
+      amount === null || amount <= 0 || !safeString(invoice.currency)) return null;
 
     const intent = objectValue(await onvo(`/payment-intents/${encodeURIComponent(paymentIntentId)}`));
     if (!intent || intent.id !== paymentIntentId || intent.mode !== providerMode ||
-      !paymentIntentCustomerMatches(intent, account) || intent.amount !== amount || intent.currency !== invoice.currency ||
+      intent.amount !== amount || intent.currency !== invoice.currency ||
       (intent.invoiceId != null && intent.invoiceId !== invoiceId) ||
       (intent.subscriptionId != null && intent.subscriptionId !== account.subscription_id)) return null;
-
-    if (intent.status === "succeeded" && intent.receivedAmount === amount) return { type: "pending_settlement" };
-    return intent.status === "requires_action" && intent.receivedAmount === 0
-      ? { type: "onvo_3ds", paymentIntentId }
-      : null;
+    return intent;
   }
 
-  async function reconcileOnvo(owner: CoachOwner, account: Account | null, includeBankAction = false): Promise<SnapshotPayment & { account: Account | null }> {
+  async function inspectOpenInvoicePayment(account: Account, invoices: Json[]): Promise<OpenInvoicePayment> {
+    const invoice = invoices[0];
+    if (invoices.length !== 1 || invoice.status !== "open" || invoice.total !== account.plan_amount ||
+      invoice.currency !== account.plan_currency) return "pending_verification";
+    const intent = await getLinkedInvoiceIntent(account, invoice);
+    if (!intent) return "pending_verification";
+
+    const customerMatches = paymentIntentCustomerMatches(intent, account);
+    if (customerMatches && intent.status === "succeeded" && intent.receivedAmount === invoice.total) return "pending_settlement";
+    // ONVO creates the intent before assigning its customer. The verified invoice
+    // already identifies its owner, so a zero-funded intent may start checkout.
+    const customerUnassigned = intent.customerId == null && intent.customer == null;
+    const hasUnresolvedCharge = Array.isArray(intent.charges) && intent.charges.some((charge) => {
+      const status = objectValue(charge)?.status;
+      return status !== "failed" && status !== "canceled";
+    });
+    return (customerMatches || customerUnassigned) && intent.status === "requires_payment_method" &&
+      intent.receivedAmount === 0 && !hasUnresolvedCharge
+      ? "retryable"
+      : "pending_verification";
+  }
+
+  async function inspectTerminalTestSubscription(account: Account, invoices: Json[]): Promise<TerminalTestPayment> {
+    if (invoices.length === 0 || invoices.some((invoice) => !invoiceMatchesSubscription(invoice, account))) {
+      return "pending_verification";
+    }
+    const latestPaid = invoices.filter((invoice) => invoice.status === "paid")
+      .sort((left, right) => (normalizeTimestamp(right.periodEnd) ?? "").localeCompare(normalizeTimestamp(left.periodEnd) ?? ""))[0];
+    if (latestPaid) {
+      const intent = await getLinkedInvoiceIntent(account, latestPaid);
+      const paidThrough = normalizeTimestamp(latestPaid.periodEnd);
+      if (!intent || !paidThrough || !paymentIntentConfirmsInvoice(intent, latestPaid, account)) return "pending_verification";
+      return hasActiveLegacyPaidAccess("paid", paidThrough) ? "paid_access" : "replaceable";
+    }
+    if (invoices.length !== 1) return "pending_verification";
+
+    const invoice = invoices[0];
+    const intent = await getLinkedInvoiceIntent(account, invoice);
+    if (!intent) return "pending_verification";
+    const customerMatches = paymentIntentCustomerMatches(intent, account) ||
+      (intent.customerId == null && intent.customer == null);
+    if (customerMatches && intent.status === "succeeded" && intent.receivedAmount === invoice.total) {
+      return "pending_settlement";
+    }
+    const charges = Array.isArray(intent.charges)
+      ? (intent.latestCharge == null ? intent.charges : [...intent.charges, intent.latestCharge])
+      : null;
+    // ONVO Test can still capture an old open bank challenge after all three
+    // records look canceled. Require definitive zero-value charge evidence.
+    return invoice.status === "void" && intent.status === "canceled" && customerMatches &&
+        intent.receivedAmount === 0 && intent.capturableAmount === 0 &&
+        charges?.every((charge) => ["failed", "canceled"].includes(String(objectValue(charge)?.status)))
+      ? "replaceable"
+      : "pending_verification";
+  }
+
+  async function reconcileOnvo(owner: CoachOwner, account: Account | null): Promise<SnapshotPayment & { account: Account | null }> {
     if (!account?.subscription_id || !account.customer_id) return { account, nextAction: null };
     const remote = await onvo(`/subscriptions/${encodeURIComponent(account.subscription_id)}`) as Json;
     if (remote.id !== account.subscription_id || remote.customerId !== account.customer_id || remote.mode !== providerMode) {
@@ -535,6 +592,8 @@ export function createRuntimeDependencies(
       throw new BillingRequestError(409, "onvo_price_mismatch", "The live checkout price no longer matches this subscription.");
     }
     const invoices = await listProviderInvoices(account);
+    let paidInvoiceAwaitingActivation = false;
+    let confirmedPaidInvoice = false;
     for (const invoice of invoices) {
       if (!invoiceMatchesSubscription(invoice, account)) {
         throw new BillingRequestError(409, "onvo_invoice_mismatch", "ONVO returned a renewal that does not match this subscription.");
@@ -546,7 +605,11 @@ export function createRuntimeDependencies(
       if (invoice.status === "paid" && paymentIntentId) {
         const intent = await onvo(`/payment-intents/${encodeURIComponent(paymentIntentId)}`) as Json;
         if (paymentIntentConfirmsInvoice(intent, invoice, account)) {
-          await recordInvoice(owner, { ...invoice, paymentIntentId }, mode, account.subscription_id);
+          if (remote.status === "incomplete") paidInvoiceAwaitingActivation = true;
+          else {
+            await recordInvoice(owner, { ...invoice, paymentIntentId }, mode, account.subscription_id);
+            confirmedPaidInvoice = true;
+          }
         } else if (intent.mode !== providerMode || !paymentIntentCustomerMatches(intent, account) || intent.id !== paymentIntentId) {
           throw new BillingRequestError(409, "onvo_payment_mismatch", "ONVO returned a payment that does not match this renewal.");
         } else if (intent.status !== "succeeded") {
@@ -561,13 +624,24 @@ export function createRuntimeDependencies(
     const current = await getOwnerAccount(owner);
     const remoteUpdatedAt = normalizeTimestamp(remote.updatedAt);
     const lastProviderUpdate = normalizeTimestamp(current?.onvo_subscription_updated_at);
-    const openPayment = isLive && canSubscribe(owner) && remote.status === "incomplete" &&
-        !account.paid_through && !current?.paid_through && !hasActiveLegacyPaidAccess(owner.coachPlan, owner.nextPlanPaymentDate)
-      ? await inspectOpenInvoicePayment(account, invoices)
+    let openPayment: OpenInvoicePayment | null = null;
+    if (canSubscribe(owner) && remote.status === "incomplete" &&
+        !hasActiveLegacyPaidAccess("paid", account.paid_through) && !hasActiveLegacyPaidAccess("paid", current?.paid_through) &&
+        !hasActiveLegacyPaidAccess(owner.coachPlan, owner.nextPlanPaymentDate)) {
+      openPayment = paidInvoiceAwaitingActivation ? "pending_settlement" : await inspectOpenInvoicePayment(account, invoices);
+    }
+    const terminalTestPayment = mode === "onvo_test" && !confirmedPaidInvoice &&
+        (remote.status === "canceled" || remote.status === "incomplete_expired")
+      ? await inspectTerminalTestSubscription(account, invoices)
       : null;
-    const paymentPendingSettlement = openPayment?.type === "pending_settlement";
+    const paymentPendingSettlement = openPayment === "pending_settlement" || terminalTestPayment === "pending_settlement";
+    const paymentPendingVerification = openPayment === "pending_verification" || terminalTestPayment === "pending_verification";
     if (remoteUpdatedAt && lastProviderUpdate && remoteUpdatedAt < lastProviderUpdate) {
-      return { account: current, nextAction: null, paymentPendingSettlement };
+      return {
+        account: current,
+        paymentPendingSettlement,
+        paymentPendingVerification: !paymentPendingSettlement && (paymentPendingVerification || current?.subscription_status === "incomplete"),
+      };
     }
     const remoteMethodId = safeString(remote.paymentMethodId) ?? current?.payment_method_id ?? null;
     const card = await getPaymentMethodIfOwned({ ...(current ?? account), payment_method_id: remoteMethodId });
@@ -588,10 +662,12 @@ export function createRuntimeDependencies(
       canceled_at: normalizeTimestamp(remote.canceledAt),
       ...(remoteUpdatedAt ? { onvo_subscription_updated_at: remoteUpdatedAt } : {}),
     }, current);
-    const nextAction = includeBankAction && openPayment?.type === "onvo_3ds"
-      ? openPayment
-      : null;
-    return { account: updated, nextAction, paymentPendingSettlement };
+    return {
+      account: updated,
+      checkoutReady: openPayment === "retryable",
+      paymentPendingVerification,
+      paymentPendingSettlement,
+    };
   }
 
   async function getPaymentMethodIfOwned(account: Account | null) {
@@ -601,7 +677,7 @@ export function createRuntimeDependencies(
     return parseCard(method.card);
   }
 
-  async function snapshot(owner: CoachOwner, includeBankAction = false) {
+  async function snapshot(owner: CoachOwner) {
     if (mode === "simulator") {
       if (!localSimulatorAllowed) return emptySnapshot(mode, "The local simulator is disabled outside local Supabase.");
       const account = await getOwnerAccount(owner);
@@ -614,7 +690,7 @@ export function createRuntimeDependencies(
     if (isLive && !account?.subscription_id && !canSubscribe(owner)) return liveDisabledSnapshot();
     // Existing subscribers remain able to check status and cancel if a catalog price is retired.
     const plan = isLive && !account?.subscription_id ? await configuredPlan() : testPlan;
-    const reconciled = await reconcileOnvo(owner, account, includeBankAction);
+    const reconciled = await reconcileOnvo(owner, account);
     const invoices = await invoiceRows(owner.id);
     return toSnapshot(owner, reconciled.account, invoices, plan, reconciled);
   }
@@ -664,9 +740,9 @@ export function createRuntimeDependencies(
           throw new BillingRequestError(409, "onvo_subscription_mismatch", "ONVO returned a subscription that does not match this account.");
         }
         if (existing.status !== "canceled" && existing.status !== "incomplete_expired") {
-          if (existing.cancelAtPeriodEnd !== true || (isLive && existing.status === "incomplete")) {
+          if (existing.cancelAtPeriodEnd !== true || existing.status === "incomplete") {
             const reconciled = await reconcileOnvo(owner, account);
-            if (existing.cancelAtPeriodEnd !== true || reconciled.paymentPendingSettlement) {
+            if (existing.cancelAtPeriodEnd !== true || reconciled.paymentPendingSettlement || reconciled.paymentPendingVerification) {
               return toSnapshot(owner, reconciled.account, await invoiceRows(owner.id), testPlan, reconciled);
             }
           }
@@ -682,7 +758,23 @@ export function createRuntimeDependencies(
             current_period_end: normalizeTimestamp(resumed.currentPeriodEnd),
             ...(resumedAt ? { onvo_subscription_updated_at: resumedAt } : {}),
           }, account);
+          if (account.subscription_status === "incomplete") {
+            const reconciled = await reconcileOnvo(owner, account);
+            return toSnapshot(owner, reconciled.account, await invoiceRows(owner.id), testPlan, reconciled);
+          }
           return toSnapshot(owner, account, await invoiceRows(owner.id), testPlan);
+        }
+        if (mode === "onvo_test" && !paidAccessRemains) {
+          const terminalPayment = await inspectTerminalTestSubscription(account, await listProviderInvoices(account));
+          if (terminalPayment === "paid_access") {
+            throw new BillingRequestError(409, "legacy_pro_active", "Your current Pro access is already paid through its displayed date. A new subscription can start after that access expires.");
+          }
+          if (terminalPayment !== "replaceable") {
+            return toSnapshot(owner, { ...account, subscription_status: String(existing.status) }, await invoiceRows(owner.id), testPlan, {
+              paymentPendingVerification: terminalPayment === "pending_verification",
+              paymentPendingSettlement: terminalPayment === "pending_settlement",
+            });
+          }
         }
       }
       if (paidAccessRemains) {
@@ -750,11 +842,11 @@ export function createRuntimeDependencies(
         plan_interval: plan.interval,
         plan_interval_count: plan.intervalCount,
       }, account);
-      if (isLive && matching && account.subscription_status === "incomplete") {
+      if (matching && account.subscription_status === "incomplete") {
         const reconciled = await reconcileOnvo(owner, account);
         return toSnapshot(owner, reconciled.account, await invoiceRows(owner.id), plan, reconciled);
       }
-      return toSnapshot(owner, account, await invoiceRows(owner.id), plan);
+      return toSnapshot(owner, account, await invoiceRows(owner.id), plan, { checkoutReady: !matching });
     } finally {
       await release(owner.id, claimId);
     }
@@ -846,7 +938,7 @@ export function createRuntimeDependencies(
 
   async function reconcile(owner: CoachOwner) {
     requireBillingReady();
-    return await withCoachLock(owner, () => snapshot(owner, true));
+    return await withCoachLock(owner, () => snapshot(owner));
   }
 
   async function simulateUnlocked(owner: CoachOwner, scenario: "success" | "decline" | "requires_action" | "renewal_failed") {

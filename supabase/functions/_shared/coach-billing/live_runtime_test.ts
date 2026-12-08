@@ -377,21 +377,25 @@ Deno.test("live checkout uses the verified monthly price, saves only live paymen
   );
 });
 
-Deno.test("explicit live reconciliation lets the invited coach resume the same unpaid bank challenge", async () => {
+Deno.test("live reconciliation holds an unpaid bank challenge and keeps the existing subscription", async () => {
   const fixture = liveFixture(true, incompleteAccount);
   fixture.setPayment(pendingIntent, [openInvoice]);
 
-  const overview = await fixture.deps.status(owner) as { nextAction: unknown };
-  assertEquals(overview.nextAction, null);
+  for (const action of ["status", "reconcile", "subscribe"] as const) {
+    const snapshot = await fixture.deps[action](owner) as {
+      nextAction: unknown;
+      checkout: unknown;
+      paymentPendingVerification?: boolean;
+      subscription: { id: string; status: string; paidThrough: string | null };
+    };
+    assertEquals(snapshot.nextAction, null);
+    assertEquals(snapshot.checkout, null);
+    assertEquals(snapshot.paymentPendingVerification, true);
+    assertEquals(snapshot.subscription.id, "sub-live");
+    assertEquals(snapshot.subscription.status, "incomplete");
+    assertEquals(snapshot.subscription.paidThrough, null);
+  }
   assertEquals(fixture.calls.includes("GET /v1/payment-intents/intent-live"), true);
-
-  const reconciled = await fixture.deps.reconcile(owner) as {
-    nextAction: unknown;
-    subscription: { status: string; paidThrough: string | null };
-  };
-  assertEquals(reconciled.nextAction, { type: "onvo_3ds", paymentIntentId: "intent-live" });
-  assertEquals(reconciled.subscription.status, "incomplete");
-  assertEquals(reconciled.subscription.paidThrough, null);
   assertEquals(fixture.recorded.every((invoice) => invoice.p_status === "open"), true);
   assertEquals(fixture.calls.filter((call) => call.startsWith("POST /v1/")), []);
 });

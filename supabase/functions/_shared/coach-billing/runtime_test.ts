@@ -95,6 +95,7 @@ Deno.test("invoice reconciliation requires matching test subscription, customer,
   };
   assertEquals(invoiceMatchesSubscription(invoice, account), true);
   assertEquals(paymentIntentConfirmsInvoice(intent, invoice, account), true);
+  assertEquals(paymentIntentConfirmsInvoice({ ...intent, receivedAmount: 600 }, invoice, account), false);
   assertEquals(invoiceMatchesSubscription({ ...invoice, mode: "live" }, account), false);
   assertEquals(invoiceMatchesSubscription({ ...invoice, subscriptionId: "sub-other" }, account), false);
   assertEquals(paymentIntentConfirmsInvoice({ ...intent, amount: 999 }, invoice, account), false);
@@ -355,7 +356,7 @@ Deno.test("expanded ONVO customer identity confirms only matching and unambiguou
   assertEquals(paymentIntentConfirmsInvoice({ ...intent, customer: null }, invoice, account), false);
 });
 
-Deno.test("expanded customer settlement grants the paid period and leaves the next open renewal unpaid", async () => {
+Deno.test("ONVO Test reopens only an uncaptured, retryable checkout and waits for the paid subscription", async () => {
   let account: Record<string, unknown> = {
     coach_id: "coach-1", mode: "onvo_test", customer_id: "cus-owner", subscription_id: "sub-owner",
     subscription_status: "incomplete", payment_method_id: null, paid_through: null,
@@ -363,6 +364,12 @@ Deno.test("expanded customer settlement grants the paid period and leaves the ne
     plan_interval: "month", plan_interval_count: 1, cancel_at_period_end: false,
   };
   let entitlement = "standard";
+  let invoiceStatus = "open";
+  let subscriptionStatus = "incomplete";
+  let intentStatus = "requires_payment_method";
+  let receivedAmount = 0;
+  let intentCustomer: string | null = null;
+  let chargeStatus: string | null = null;
   const recorded: Array<Record<string, unknown>> = [];
   const paid = { id: "inv-paid", mode: "test", subscriptionId: "sub-owner", customerId: "cus-owner", paymentIntentId: "pi-paid", status: "paid", total: 1815, currency: "USD", createdAt: "2099-01-01T00:00:00Z", periodStart: "2099-01-01T00:00:00Z", periodEnd: "2099-02-01T00:00:00Z" };
   const next = { ...paid, id: "inv-next", paymentIntentId: null, status: "open", periodStart: "2099-02-01T00:00:00Z", periodEnd: "2099-03-01T00:00:00Z" };
@@ -372,6 +379,9 @@ Deno.test("expanded customer settlement grants the paid period and leaves the ne
     ONVO_PUBLISHABLE_KEY: "onvo_test_publishable_key_fixture", ONVO_PRICE_ID: "price-1",
   }, async (input, init) => {
     const path = new URL(String(input)).pathname;
+    if (path.startsWith("/v1/") && init?.method === "POST") {
+      throw new Error(`Reconciliation must not write to ONVO: ${path}`);
+    }
     const body = init?.body ? JSON.parse(String(init.body)) : null;
     const json = (value: unknown) => new Response(JSON.stringify(value));
     if (path.endsWith("/rpc/claim_coach_billing_operation")) return json("claim-1");
@@ -382,9 +392,11 @@ Deno.test("expanded customer settlement grants the paid period and leaves the ne
     }
     if (path === "/rest/v1/coach_billing_invoices") return json(recorded.map(row => ({ provider_invoice_id: row.p_provider_invoice_id, status: row.p_status, amount: row.p_amount, currency: row.p_currency, created_at: row.p_created_at, period_start: row.p_period_start, period_end: row.p_period_end })));
     if (path.endsWith("/prices/price-1")) return json({ id: "price-1", mode: "test", type: "recurring", isActive: true, unitAmount: 1815, currency: "USD", recurring: { interval: "month", intervalCount: 1 } });
-    if (path.endsWith("/subscriptions/sub-owner")) return json({ id: "sub-owner", customerId: "cus-owner", mode: "test", status: "active", currentPeriodStart: paid.periodStart, currentPeriodEnd: paid.periodEnd, cancelAtPeriodEnd: false });
-    if (path === "/v1/invoices") return json({ data: [paid, next] });
-    if (path.endsWith("/payment-intents/pi-paid")) return json({ id: "pi-paid", mode: "test", status: "succeeded", amount: 1815, currency: "USD", customer: { id: "cus-owner" } });
+    const subscription = { id: "sub-owner", customerId: "cus-owner", mode: "test", status: subscriptionStatus, currentPeriodStart: paid.periodStart, currentPeriodEnd: paid.periodEnd, cancelAtPeriodEnd: false, metadata: { coachId: "coach-1" } };
+    if (path === "/v1/subscriptions") return json({ data: [subscription] });
+    if (path.endsWith("/subscriptions/sub-owner")) return json(subscription);
+    if (path === "/v1/invoices") return json({ data: invoiceStatus === "paid" ? [paid, next] : [{ ...paid, status: invoiceStatus }] });
+    if (path.endsWith("/payment-intents/pi-paid")) return json({ id: "pi-paid", mode: "test", status: intentStatus, amount: 1815, receivedAmount, currency: "USD", ...(intentCustomer ? { customer: { id: intentCustomer } } : {}), charges: chargeStatus ? [{ status: chargeStatus }] : [] });
     if (path.endsWith("/rpc/record_coach_billing_invoice")) {
       recorded.push(body);
       if (body.p_status === "paid") { entitlement = "paid"; account.paid_through = body.p_period_end.slice(0, 10); }
@@ -392,11 +404,179 @@ Deno.test("expanded customer settlement grants the paid period and leaves the ne
     }
     throw new Error(`Unexpected request: ${path}`);
   });
+  type PaymentSnapshot = {
+    nextAction: unknown;
+    checkout: { subscriptionId: string } | null;
+    paymentPendingVerification?: boolean;
+    paymentPendingSettlement?: boolean;
+    subscription: { status: string; paidThrough: string | null } | null;
+  };
+  const owner = { id: "coach-1", email: null, name: null };
+  const unassignedIntent = await deps.status(owner) as PaymentSnapshot;
+  assertEquals(unassignedIntent.checkout?.subscriptionId, "sub-owner");
+  intentCustomer = "cus-foreign";
+  const foreignIntent = await deps.reconcile(owner) as PaymentSnapshot;
+  assertEquals(foreignIntent.checkout, null);
+  assertEquals(foreignIntent.paymentPendingVerification, true);
+
+  intentCustomer = "cus-owner";
+  chargeStatus = "failed";
+  const declined = await deps.reconcile(owner) as PaymentSnapshot;
+  assertEquals(declined.nextAction, null);
+  assertEquals(declined.checkout?.subscriptionId, "sub-owner");
+  assertEquals(declined.paymentPendingVerification, undefined);
+
+  account = { ...account, subscription_id: null, subscription_create_pending: true };
+  intentStatus = "requires_action";
+  const relinked = await deps.subscribe(owner) as PaymentSnapshot;
+  assertEquals(relinked.paymentPendingVerification, true);
+  assertEquals(relinked.checkout, null);
+  assertEquals(account.subscription_id, "sub-owner");
+
+  for (const [status, amount, charge] of [
+    ["requires_action", 0, "pending"],
+    ["processing", 0, "pending"],
+    ["requires_capture", 0, "pending"],
+    ["requires_payment_method", 0, "pending"],
+    ["succeeded", 400, "succeeded"],
+  ] as const) {
+    intentStatus = status;
+    receivedAmount = amount;
+    chargeStatus = charge;
+    for (const action of ["status", "reconcile", "subscribe"] as const) {
+      const pending = await deps[action](owner) as PaymentSnapshot;
+      assertEquals(pending.checkout, null);
+      assertEquals(pending.nextAction, null);
+      assertEquals(pending.paymentPendingVerification, true);
+      assertEquals(pending.paymentPendingSettlement, undefined);
+      assertEquals(pending.subscription?.paidThrough, null);
+    }
+  }
+
+  intentStatus = "succeeded";
+  receivedAmount = 1815;
+  for (const action of ["status", "reconcile", "subscribe"] as const) {
+    const pending = await deps[action](owner) as PaymentSnapshot;
+    assertEquals(pending.checkout, null);
+    assertEquals(pending.nextAction, null);
+    assertEquals(pending.subscription?.paidThrough, null);
+    assertEquals(pending.paymentPendingSettlement, true);
+  }
   assertEquals(entitlement, "standard");
-  const snapshot = await deps.status({ id: "coach-1", email: null, name: null }) as { subscription: { status: string; paidThrough: string } };
-  assertEquals(snapshot.subscription.status, "active");
-  assertEquals(snapshot.subscription.paidThrough, "2099-02-01");
+
+  invoiceStatus = "paid";
+  const awaitingActivation = await deps.status(owner) as PaymentSnapshot;
+  assertEquals(awaitingActivation.paymentPendingSettlement, true);
+  assertEquals(awaitingActivation.checkout, null);
+  assertEquals(awaitingActivation.subscription?.paidThrough, null);
+  assertEquals(entitlement, "standard");
+
+  subscriptionStatus = "active";
+  const snapshot = await deps.status(owner) as PaymentSnapshot;
+  assertEquals(snapshot.subscription?.status, "active");
+  assertEquals(snapshot.subscription?.paidThrough, "2099-02-01");
   assertEquals(entitlement, "paid");
   assertEquals(recorded.filter(row => row.p_status === "paid").length, 1);
   assertEquals(recorded.find(row => row.p_provider_invoice_id === "inv-next")?.p_status, "open");
+});
+
+Deno.test("ONVO Test keeps a terminal subscription blocked until its payment is definitively closed", async () => {
+  const owner = { id: "coach-1", email: null, name: null };
+  const originalAccount = {
+    coach_id: owner.id, mode: "onvo_test", customer_id: "cus-1", subscription_id: "sub-1",
+    subscription_status: "incomplete", plan_amount: 1815, plan_currency: "USD", paid_through: null,
+  };
+  let account: Record<string, unknown> = { ...originalAccount };
+  let subscriptionStatus = "canceled";
+  const invoice = {
+    id: "inv-1", customerId: "cus-1", subscriptionId: "sub-1", mode: "test", status: "void",
+    total: 1815, currency: "USD", paymentIntentId: "pi-1", createdAt: "2024-01-01T00:00:00Z",
+    periodStart: "2024-01-01T00:00:00Z", periodEnd: "2024-02-01T00:00:00Z",
+  };
+  const canceledIntent = {
+    id: "pi-1", customerId: "cus-1", mode: "test", status: "canceled",
+    amount: 1815, receivedAmount: 0, capturableAmount: 0, currency: "USD", charges: [{ status: "canceled" }],
+  };
+  let intent: Record<string, unknown> = canceledIntent;
+  let creations = 0;
+  const deps = createRuntimeDependencies({
+    SUPABASE_URL: "http://127.0.0.1:54321", SUPABASE_ANON_KEY: "anon", SUPABASE_SERVICE_ROLE_KEY: "service",
+    COACH_BILLING_MODE: "onvo_test", ONVO_SECRET_KEY: "onvo_test_secret_key_fixture",
+    ONVO_PUBLISHABLE_KEY: "onvo_test_publishable_key_fixture", ONVO_PRICE_ID: "price-1",
+  }, async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    const method = init?.method ?? "GET";
+    const json = (value: unknown) => new Response(JSON.stringify(value));
+    if (path.endsWith("/rpc/claim_coach_billing_operation")) return json("claim-1");
+    if (path.endsWith("/rpc/release_coach_billing_operation") || path.endsWith("/rpc/record_coach_billing_invoice")) return json(true);
+    if (path === "/rest/v1/coach_billing_accounts") {
+      if (method === "POST") { account = { ...account, ...JSON.parse(String(init?.body)) }; return new Response(null, { status: 201 }); }
+      return json([account]);
+    }
+    if (path === "/rest/v1/coach_billing_invoices") return json([]);
+    if (path === "/v1/prices/price-1") return json({ id: "price-1", mode: "test", type: "recurring", isActive: true, unitAmount: 1815, currency: "USD", recurring: { interval: "month", intervalCount: 1 } });
+    if (path === "/v1/subscriptions/sub-1" && method === "GET") return json({ id: "sub-1", customerId: "cus-1", mode: "test", status: subscriptionStatus });
+    if (path === "/v1/payment-intents/pi-1" && method === "GET") return json(intent);
+    if (path === "/v1/invoices" && method === "GET") return json({ data: [invoice] });
+    if (path === "/v1/subscriptions" && method === "GET") return json({ data: [] });
+    if (path === "/v1/subscriptions" && method === "POST") {
+      creations++;
+      return json({ id: "sub-2", customerId: "cus-1", mode: "test", status: "incomplete" });
+    }
+    throw new Error(`Unexpected request ${method} ${path}`);
+  });
+  type Snapshot = {
+    subscription: { status: string; paidThrough: string | null };
+    checkout: { subscriptionId: string } | null;
+    paymentPendingVerification?: boolean;
+    paymentPendingSettlement?: boolean;
+  };
+  for (const [patch, captured] of [
+    [{ status: "succeeded", receivedAmount: 1815, charges: [{ status: "succeeded" }] }, true],
+    [{ capturableAmount: 1815, charges: [{ status: "pending" }] }, false],
+    [{ capturableAmount: 1815 }, false],
+    [{ charges: [{ status: "pending" }] }, false],
+    [{ charges: [{ status: "unknown" }] }, false],
+    [{ charges: [{ status: "succeeded" }] }, false],
+    [{ receivedAmount: 300 }, false],
+    [{ charges: null }, false],
+  ] as const) {
+    intent = { ...canceledIntent, ...patch };
+    for (const action of ["status", "reconcile", "subscribe"] as const) {
+      const snapshot = await deps[action](owner) as Snapshot;
+      assertEquals(snapshot.subscription.status, "canceled");
+      assertEquals(snapshot.subscription.paidThrough, null);
+      assertEquals(snapshot.paymentPendingSettlement, captured ? true : undefined);
+      assertEquals(snapshot.paymentPendingVerification, captured ? undefined : true);
+      assertEquals(snapshot.checkout, null);
+    }
+  }
+  assertEquals(creations, 0);
+
+  subscriptionStatus = "incomplete_expired";
+  intent = canceledIntent;
+  invoice.status = "open";
+  assertEquals((await deps.subscribe(owner) as Snapshot).paymentPendingVerification, true);
+  assertEquals(creations, 0);
+
+  invoice.status = "void";
+  const replacement = await deps.subscribe(owner) as Snapshot;
+  assertEquals(replacement.checkout?.subscriptionId, "sub-2");
+  assertEquals(creations, 1);
+
+  account = { ...originalAccount };
+  subscriptionStatus = "canceled";
+  invoice.status = "paid";
+  intent = { ...canceledIntent, status: "succeeded", receivedAmount: 1815, charges: [{ status: "succeeded" }] };
+  invoice.periodEnd = "2099-02-01T00:00:00Z";
+  let failure = "";
+  try { await deps.subscribe(owner); }
+  catch (error) { failure = (error as { code?: string }).code ?? ""; }
+  assertEquals(failure, "legacy_pro_active");
+  assertEquals(creations, 1);
+
+  invoice.periodEnd = "2024-02-01T00:00:00Z";
+  const renewal = await deps.subscribe(owner) as Snapshot;
+  assertEquals(renewal.checkout?.subscriptionId, "sub-2");
+  assertEquals(creations, 2);
 });
