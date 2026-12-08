@@ -7,7 +7,7 @@ import { CoachBillingWithdrawalService } from '../../../core/data/coach-billing-
 import { CoachDataService, CoachProfile } from '../../../core/data/coach-data.service';
 import { CoachBillingComponent } from './coach-billing.component';
 
-describe('CoachBillingComponent pending verification', () => {
+describe('CoachBillingComponent', () => {
   const originalSdk = window.onvo;
   const profile: CoachProfile = {
     id: 'coach-1', name: 'Test Coach', email: 'coach@example.test', brandColor: '#123456',
@@ -20,6 +20,35 @@ describe('CoachBillingComponent pending verification', () => {
   };
 
   afterEach(() => { window.onvo = originalSdk; });
+
+  it('shows Standard and allows a new subscription after a withdrawal ends paid access', async () => {
+    const closed: CoachBillingSnapshot = {
+      mode: 'onvo_live', configured: true, canSubscribe: true, publicKey: null, nextAction: null,
+      plan: { id: 'price-pro', name: 'Pro', amount: 1815, currency: 'USD', interval: 'month', intervalCount: 1 },
+      subscription: { ...subscription, status: 'canceled', currentPeriodEnd: '2099-01-08T06:00:00Z' },
+      paymentMethod: null, invoices: [], checkout: null
+    };
+    TestBed.configureTestingModule({ providers: [
+      provideRouter([]),
+      { provide: AuthService, useValue: { user: () => null } },
+      { provide: CoachBillingService, useValue: { available: true, status: async () => closed } },
+      { provide: CoachBillingWithdrawalService, useValue: { currentSubscription: async () => null, listForCoach: async () => [] } },
+      { provide: CoachDataService, useValue: {} }
+    ] });
+    const fixture = TestBed.createComponent(CoachBillingComponent);
+    fixture.componentRef.setInput('profile', profile);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const panel: HTMLElement = fixture.nativeElement;
+    expect(panel.querySelector('.plan-name')?.textContent?.trim()).toBe('Estándar');
+    expect(panel.textContent).toContain('tu acceso a Pro terminó');
+    expect(panel.textContent).not.toContain('Acceso a Pro hasta');
+    expect(Array.from(panel.querySelectorAll('button')).some(button =>
+      button.textContent?.trim() === 'Suscribirme a Pro' && !button.disabled
+    )).toBeTrue();
+  });
 
   for (const mode of ['onvo_live', 'onvo_test'] as const satisfies readonly OnvoBillingMode[]) {
     it(`offers status only until ONVO allows checkout or confirms payment in ${mode}`, async () => {

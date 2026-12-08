@@ -89,6 +89,8 @@ function fixture(
     payment?: unknown;
     invoice?: unknown;
     accounts?: readonly unknown[];
+    currentSubscriptionId?: string;
+    recordedClosedInvoice?: boolean;
     stored?: string[];
     saveStatus?: number;
   } = {},
@@ -126,11 +128,17 @@ function fixture(
           url.searchParams.has("customer_id") ? "eq.cus-1" : "eq.sub-1",
         );
         return json(options.accounts ?? [billingAccount]);
+      case "/rest/v1/coach_billing_invoices":
+        assertEquals(url.searchParams.get("coach_id"), "eq.coach-1");
+        assertEquals(url.searchParams.get("provider"), "eq.onvo_test");
+        assertEquals(url.searchParams.get("subscription_id"), "eq.sub-1");
+        assertEquals(url.searchParams.get("payment_intent_id"), "eq.intent-1");
+        return json(options.recordedClosedInvoice ? [{ provider_invoice_id: invoice.id }] : []);
       case "/v1/payment-intents/intent-1":
         return json(options.payment ?? payment);
       case "/v1/invoices":
         assertEquals(Object.fromEntries(url.searchParams), {
-          subscriptionId: "sub-1",
+          subscriptionId: options.currentSubscriptionId ?? "sub-1",
           paymentIntentId: "intent-1",
           customerId: "cus-1",
           limit: "2",
@@ -164,6 +172,31 @@ function billingError(code: string) {
   return (error: unknown) =>
     error instanceof BillingRequestError && error.code === code;
 }
+
+Deno.test("signed payment notices cannot reopen access after a closed withdrawal", async () => {
+  const closedAccount = {
+    ...billingAccount,
+    subscription_status: "canceled",
+    withdrawal_closed_subscription_id: billingAccount.subscription_id,
+  };
+  const current = fixture({ accounts: [closedAccount] });
+  assertEquals(await current.deps.receiveSignedWebhook(paymentEvent), { received: true, ignored: true });
+  assertEquals(await current.deps.receiveSignedWebhook(failureEvent), { received: true, ignored: true });
+  assertEquals(current.saved, []);
+
+  const replaced = fixture({
+    accounts: [{ ...closedAccount, subscription_id: "sub-2", subscription_status: "incomplete" }],
+    currentSubscriptionId: "sub-2",
+    invoice: null,
+    recordedClosedInvoice: true,
+  });
+  assertEquals(await replaced.deps.receiveSignedWebhook(paymentEvent), { received: true, ignored: true });
+  assertEquals(replaced.saved, []);
+
+  const newPayment = fixture({ accounts: [{ ...billingAccount, withdrawal_closed_subscription_id: "sub-old" }] });
+  assertEquals(await newPayment.deps.receiveSignedWebhook(paymentEvent), { received: true, duplicate: false });
+  assertEquals(newPayment.saved[0]?.p_subscription_id, "sub-1");
+});
 
 Deno.test("signed configuration respects the billing mode and its production safeguards", async () => {
   const noNetwork = () => {

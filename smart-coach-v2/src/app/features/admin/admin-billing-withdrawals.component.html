@@ -24,6 +24,7 @@
   } @else {
     <ul class="withdrawal-list">
       @for (request of rows(); track request.id) {
+        @let reviewLabel = request.status === 'pending' ? 'Revisar' : canCloseWithdrawal(request) ? 'Gestionar cierre' : 'Ver resolución';
         <li class="withdrawal-row">
           <div class="withdrawal-owner">
             <strong>{{ requesterName(request) }}</strong>
@@ -37,14 +38,17 @@
             @if (request.status === 'pending') {
               <span class="withdrawal-label">Reintegro, si procede</span>
               <time [attr.datetime]="request.refund_due_on">Hasta el {{ formatDate(request.refund_due_on) }}</time>
+            } @else if (request.access_ended_at) {
+              <span class="withdrawal-label">Acceso finalizado</span>
+              <time [attr.datetime]="request.access_ended_at">{{ formatDate(request.access_ended_at, true) }}</time>
             } @else {
               <span class="withdrawal-label">Resuelta</span>
               <time [attr.datetime]="request.resolved_at">{{ formatDate(request.resolved_at, true) }}</time>
             }
           </div>
           <button type="button" class="btn btn-outline-dark withdrawal-review" (click)="open(request)"
-            [attr.aria-label]="(request.status === 'pending' ? 'Revisar' : 'Ver resolución de') + ' la solicitud de ' + requesterName(request) + ' recibida el ' + formatDate(request.requested_at, true)">
-            {{ request.status === 'pending' ? 'Revisar' : 'Ver resolución' }}
+            [attr.aria-label]="reviewLabel + ' para ' + requesterName(request) + ', solicitud recibida el ' + formatDate(request.requested_at, true)">
+            {{ reviewLabel }}
           </button>
         </li>
       } @empty {
@@ -95,16 +99,22 @@
       @if (request.current_period_start && request.current_period_end) {
         <div><dt>Período al solicitar el retracto</dt><dd>{{ formatDate(request.current_period_start) }} al {{ formatDate(request.current_period_end) }}</dd></div>
       }
-      <div><dt>Suscripción</dt><dd>{{ request.subscription_id }}<span class="withdrawal-label">{{ request.billing_mode === 'simulator' ? 'Simulador' : 'ONVO de prueba' }}</span></dd></div>
+      <div><dt>Suscripción</dt><dd>{{ request.subscription_id }}<span class="withdrawal-label">{{ modeLabels[request.billing_mode] }}</span></dd></div>
       @if (request.resolved_at) {
         <div><dt>Resuelta</dt><dd><time [attr.datetime]="request.resolved_at">{{ formatDate(request.resolved_at, true) }}</time></dd></div>
       }
       @if (request.resolution_note; as resolutionNote) {
         <div><dt>Nota para el entrenador</dt><dd class="withdrawal-note">{{ resolutionNote }}</dd></div>
       }
+      @if (request.access_ended_at; as accessEndedAt) {
+        <div><dt>Acceso finalizado</dt><dd><time [attr.datetime]="accessEndedAt">{{ formatDate(accessEndedAt, true) }}</time></dd></div>
+        <div><dt>ID de reembolso</dt><dd>{{ request.refund_reference }}</dd></div>
+      }
     </dl>
 
-    @if (request.status === 'approved') { <p class="withdrawal-reminder">{{ refundReminder }}</p> }
+    @if (request.status === 'approved' && !request.access_ended_at && !canCloseWithdrawal(request)) {
+      <p class="withdrawal-reminder">{{ refundReminder }}</p>
+    }
 
     @if (request.status === 'pending') {
       <form (ngSubmit)="save()">
@@ -125,6 +135,33 @@
           <button type="button" class="btn btn-outline-dark" [disabled]="saving()" (click)="close()">Cerrar</button>
           <button type="submit" class="btn btn-primary" [disabled]="saving() || !decision() || !note().trim()">
             {{ saving() ? 'Guardando…' : 'Guardar resolución' }}
+          </button>
+        </div>
+      </form>
+    } @else if (canCloseWithdrawal(request)) {
+      <form (ngSubmit)="closeWithdrawal()">
+        <fieldset class="withdrawal-closure" [disabled]="saving()">
+          <legend>Validación en ONVO</legend>
+          <p class="withdrawal-reminder">Al cerrar el retracto, termina el acceso a Pro de esta suscripción.</p>
+          <label class="withdrawal-note-label" for="withdrawal-refund-reference">ID de reembolso en ONVO</label>
+          <input id="withdrawal-refund-reference" class="form-control" name="refundReference" type="text" maxlength="200"
+            [ngModel]="refundReference()" (ngModelChange)="refundReference.set($event)" autocomplete="off" required
+            [attr.aria-invalid]="refundReference().trim() && !refundReferenceValid() ? 'true' : null"
+            [attr.aria-describedby]="refundReference().trim() && !refundReferenceValid() ? 'withdrawal-refund-help' : null">
+          @if (refundReference().trim() && !refundReferenceValid()) {
+            <p id="withdrawal-refund-help" class="withdrawal-label">Comprobá el ID en el reembolso de ONVO.</p>
+          }
+          <label class="withdrawal-confirmation">
+            <input class="form-check-input" type="checkbox" name="onvoConfirmed" [ngModel]="onvoConfirmed()"
+              (ngModelChange)="onvoConfirmed.set($event)" required>
+            <span>Confirmo que ONVO completó el reembolso y canceló esta suscripción.</span>
+          </label>
+        </fieldset>
+        @if (resolutionError()) { <p class="admin-feedback error" role="alert">{{ resolutionError() }}</p> }
+        <div class="admin-form-actions">
+          <button type="button" class="btn btn-outline-dark" [disabled]="saving()" (click)="close()">Volver</button>
+          <button type="submit" class="btn btn-primary" [disabled]="saving() || !refundReferenceValid() || !onvoConfirmed()">
+            {{ saving() ? 'Cerrando…' : 'Cerrar retracto' }}
           </button>
         </div>
       </form>

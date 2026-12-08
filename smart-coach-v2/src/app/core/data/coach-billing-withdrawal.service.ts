@@ -28,14 +28,17 @@ export interface CoachBillingWithdrawalRequest {
   status: CoachBillingWithdrawalStatus;
   resolved_at: string | null;
   resolution_note: string | null;
+  access_ended_at: string | null;
 }
 
-export interface AdminCoachBillingWithdrawalRequest extends CoachBillingWithdrawalRequest {
+type CoachBillingWithdrawalClosure = CoachBillingWithdrawalRequest & { refund_reference: string | null };
+
+export interface AdminCoachBillingWithdrawalRequest extends CoachBillingWithdrawalClosure {
   coach: { name: string | null; email: string | null } | null;
 }
 
 const table = 'coach_billing_withdrawal_requests';
-const columns = 'id,coach_id,billing_mode,subscription_id,requested_at,refund_due_on,current_period_start,current_period_end,first_paid_invoice_created_at,status,resolved_at,resolution_note';
+const columns = 'id,coach_id,billing_mode,subscription_id,requested_at,refund_due_on,current_period_start,current_period_end,first_paid_invoice_created_at,status,resolved_at,resolution_note,access_ended_at';
 
 @Injectable({ providedIn: 'root' })
 export class CoachBillingWithdrawalService {
@@ -72,7 +75,7 @@ export class CoachBillingWithdrawalService {
   async listForAdmin(status: CoachBillingWithdrawalStatus, offset: number, limit: number): Promise<AdminCoachBillingWithdrawalRequest[]> {
     const pending = status === 'pending';
     const { data, error } = await this.supabase.from(table)
-      .select(`${columns},coach:coaches!coach_billing_withdrawal_requests_coach_id_fkey(name,email)`)
+      .select(`${columns},refund_reference,coach:coaches!coach_billing_withdrawal_requests_coach_id_fkey(name,email)`)
       .eq('status', status)
       .order(pending ? 'requested_at' : 'resolved_at', { ascending: pending })
       .order('id')
@@ -88,5 +91,15 @@ export class CoachBillingWithdrawalService {
     });
     if (error) throw error;
     return data as CoachBillingWithdrawalRequest;
+  }
+
+  async close(id: string, refundReference: string, onvoCancelled: boolean): Promise<CoachBillingWithdrawalClosure> {
+    const { data, error } = await this.supabase.rpc('close_coach_billing_withdrawal', {
+      p_request_id: id,
+      p_refund_reference: refundReference,
+      p_onvo_cancelled: onvoCancelled
+    });
+    if (error) throw error;
+    return data as CoachBillingWithdrawalClosure;
   }
 }

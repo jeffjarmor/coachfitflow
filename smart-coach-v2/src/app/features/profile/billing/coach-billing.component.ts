@@ -169,11 +169,14 @@ export class CoachBillingComponent implements OnInit {
 
   get currentPeriodEnd(): string | null {
     const subscription = this.snapshot()?.subscription;
+    if (subscription?.status === 'canceled') return subscription.paidThrough;
     return subscription?.cancelAt || subscription?.currentPeriodEnd || subscription?.paidThrough || null;
   }
 
   get paidThrough(): string | null {
-    return this.snapshot()?.subscription?.paidThrough || this.snapshot()?.subscription?.currentPeriodEnd || null;
+    const subscription = this.snapshot()?.subscription;
+    if (subscription?.status === 'canceled') return subscription.paidThrough;
+    return subscription?.paidThrough || subscription?.currentPeriodEnd || null;
   }
 
   get latestUnpaidInvoice(): CoachBillingSnapshot['invoices'][number] | null {

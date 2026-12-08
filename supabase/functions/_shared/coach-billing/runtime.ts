@@ -18,6 +18,7 @@ type Account = {
   subscription_id: string | null;
   subscription_create_pending: boolean;
   subscription_status: string | null;
+  withdrawal_closed_subscription_id?: string | null;
   onvo_subscription_updated_at?: string | null;
   payment_method_id: string | null;
   payment_method_brand: string | null;
@@ -37,6 +38,10 @@ type Account = {
   plan_interval: "day" | "week" | "month" | "year" | null;
   plan_interval_count: number | null;
 };
+
+function wasClosedForWithdrawal(account: Account) {
+  return Boolean(account.subscription_id && account.subscription_id === account.withdrawal_closed_subscription_id);
+}
 
 const emptySnapshot = (mode: BillingMode, message?: string) => ({
   mode,
@@ -583,7 +588,7 @@ export function createRuntimeDependencies(
   }
 
   async function reconcileOnvo(owner: CoachOwner, account: Account | null): Promise<SnapshotPayment & { account: Account | null }> {
-    if (!account?.subscription_id || !account.customer_id) return { account, nextAction: null };
+    if (!account?.subscription_id || !account.customer_id || wasClosedForWithdrawal(account)) return { account, nextAction: null };
     const remote = await onvo(`/subscriptions/${encodeURIComponent(account.subscription_id)}`) as Json;
     if (remote.id !== account.subscription_id || remote.customerId !== account.customer_id || remote.mode !== providerMode) {
       throw new BillingRequestError(409, "onvo_subscription_mismatch", "ONVO returned a subscription that does not match this account.");
@@ -739,7 +744,11 @@ export function createRuntimeDependencies(
         if (existing.id !== account.subscription_id || existing.customerId !== account.customer_id || existing.mode !== providerMode) {
           throw new BillingRequestError(409, "onvo_subscription_mismatch", "ONVO returned a subscription that does not match this account.");
         }
+        const closedForWithdrawal = wasClosedForWithdrawal(account);
         if (existing.status !== "canceled" && existing.status !== "incomplete_expired") {
+          if (closedForWithdrawal) {
+            throw new BillingRequestError(409, "withdrawal_not_canceled", "ONVO aún no confirma la cancelación de la suscripción anterior.");
+          }
           if (existing.cancelAtPeriodEnd !== true || existing.status === "incomplete") {
             const reconciled = await reconcileOnvo(owner, account);
             if (existing.cancelAtPeriodEnd !== true || reconciled.paymentPendingSettlement || reconciled.paymentPendingVerification) {
@@ -764,7 +773,7 @@ export function createRuntimeDependencies(
           }
           return toSnapshot(owner, account, await invoiceRows(owner.id), testPlan);
         }
-        if (mode === "onvo_test" && !paidAccessRemains) {
+        if (mode === "onvo_test" && !paidAccessRemains && !closedForWithdrawal) {
           const terminalPayment = await inspectTerminalTestSubscription(account, await listProviderInvoices(account));
           if (terminalPayment === "paid_access") {
             throw new BillingRequestError(409, "legacy_pro_active", "Your current Pro access is already paid through its displayed date. A new subscription can start after that access expires.");
@@ -800,6 +809,7 @@ export function createRuntimeDependencies(
       const matching = Array.isArray(remoteList.data) ? (remoteList.data as Json[]).find((item) =>
         item.mode === providerMode && item.customerId === customerId && (item.metadata as Json | undefined)?.coachId === owner.id
           && (!isLive || (item.metadata as Json | undefined)?.purpose === "trainer-pro")
+          && item.id !== account?.withdrawal_closed_subscription_id
           && item.status !== "canceled" && item.status !== "incomplete_expired"
       ) : null;
       let subscription: Json;
@@ -1003,6 +1013,7 @@ export function createRuntimeDependencies(
     const account = await getOwnerAccount(owner);
     if (!account?.subscription_id || !account.customer_id) throw new BillingRequestError(409, "subscription_missing", "Webhook did not match a stored trainer subscription.");
     if (data.subscriptionId !== account.subscription_id) throw new BillingRequestError(403, "webhook_owner_mismatch", "Webhook subscription did not match the trainer account.");
+    if (wasClosedForWithdrawal(account)) return { received: true, ignored: true };
     const objectId = safeString(data.id) ?? safeString(data.paymentIntentId) ?? account.subscription_id;
     const priorEvents = await rows<{ event_key: string }>(
       "coach_billing_events",
@@ -1120,7 +1131,7 @@ export function createRuntimeDependencies(
     if (account.subscription_create_pending) {
       throw new BillingRequestError(503, "subscription_not_available", "ONVO subscription is being saved; retry webhook delivery.");
     }
-    if (!account.subscription_id || !account.customer_id) return { received: true, ignored: true };
+    if (!account.subscription_id || !account.customer_id || wasClosedForWithdrawal(account)) return { received: true, ignored: true };
     const subscriptionId = account.subscription_id;
     let invoice: Json | null;
     if (initialPayment) {
@@ -1130,6 +1141,15 @@ export function createRuntimeDependencies(
       const matches = (result.data as Json[]).filter((item) => item?.paymentIntentId === paymentIntentId);
       if (matches.length > 1) throw new BillingRequestError(409, "onvo_invoice_mismatch", "ONVO returned more than one invoice for a payment.");
       invoice = matches[0] ?? null;
+      const closedSubscriptionId = account.withdrawal_closed_subscription_id;
+      if (!invoice && closedSubscriptionId) {
+        const previousInvoices = await rows<{ provider_invoice_id: string }>(
+          "coach_billing_invoices",
+          `coach_id=eq.${encodeURIComponent(account.coach_id)}&provider=eq.${mode}&subscription_id=eq.${encodeURIComponent(closedSubscriptionId)}&payment_intent_id=eq.${encodeURIComponent(paymentIntentId!)}&select=provider_invoice_id&limit=1`,
+          signal,
+        );
+        if (previousInvoices.length || initialIntent?.subscriptionId === closedSubscriptionId) return { received: true, ignored: true };
+      }
       // Payment events also cover one-off charges. An unfinished checkout may still be settling.
       if (!invoice && account.subscription_status !== "incomplete" && account.paid_through) {
         return { received: true, ignored: true };
