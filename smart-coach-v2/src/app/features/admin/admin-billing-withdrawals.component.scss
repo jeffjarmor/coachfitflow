@@ -87,7 +87,8 @@
   margin: 18px 0 0;
 }
 
-.withdrawal-decisions legend {
+.withdrawal-decisions legend,
+.withdrawal-closure legend {
   margin: 0;
   font-size: inherit;
   font-weight: 750;
@@ -101,6 +102,18 @@
 }
 
 .withdrawal-decisions input { margin: 0; }
+
+.withdrawal-closure { margin-top: 18px; }
+
+.withdrawal-confirmation {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.withdrawal-confirmation input { flex-shrink: 0; margin: 0; }
 
 .withdrawal-reminder {
   margin: 12px 0;

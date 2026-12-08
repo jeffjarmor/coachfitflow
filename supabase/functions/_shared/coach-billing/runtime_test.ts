@@ -499,6 +499,7 @@ Deno.test("ONVO Test keeps a terminal subscription blocked until its payment is 
   };
   let intent: Record<string, unknown> = canceledIntent;
   let creations = 0;
+  let listedSubscriptions: Record<string, unknown>[] = [];
   const deps = createRuntimeDependencies({
     SUPABASE_URL: "http://127.0.0.1:54321", SUPABASE_ANON_KEY: "anon", SUPABASE_SERVICE_ROLE_KEY: "service",
     COACH_BILLING_MODE: "onvo_test", ONVO_SECRET_KEY: "onvo_test_secret_key_fixture",
@@ -518,7 +519,7 @@ Deno.test("ONVO Test keeps a terminal subscription blocked until its payment is 
     if (path === "/v1/subscriptions/sub-1" && method === "GET") return json({ id: "sub-1", customerId: "cus-1", mode: "test", status: subscriptionStatus });
     if (path === "/v1/payment-intents/pi-1" && method === "GET") return json(intent);
     if (path === "/v1/invoices" && method === "GET") return json({ data: [invoice] });
-    if (path === "/v1/subscriptions" && method === "GET") return json({ data: [] });
+    if (path === "/v1/subscriptions" && method === "GET") return json({ data: listedSubscriptions });
     if (path === "/v1/subscriptions" && method === "POST") {
       creations++;
       return json({ id: "sub-2", customerId: "cus-1", mode: "test", status: "incomplete" });
@@ -579,4 +580,27 @@ Deno.test("ONVO Test keeps a terminal subscription blocked until its payment is 
   const renewal = await deps.subscribe(owner) as Snapshot;
   assertEquals(renewal.checkout?.subscriptionId, "sub-2");
   assertEquals(creations, 2);
+
+  account = { ...originalAccount, subscription_status: "canceled", withdrawal_closed_subscription_id: "sub-1" };
+  invoice.periodEnd = "2099-02-01T00:00:00Z";
+  intent = { ...canceledIntent, status: "refunded", receivedAmount: 1815, charges: [{ status: "refunded" }] };
+  const closed = await deps.status(owner) as Snapshot;
+  assertEquals(closed.subscription.status, "canceled");
+  assertEquals(closed.subscription.paidThrough, null);
+  assertEquals(closed.paymentPendingVerification, undefined);
+
+  subscriptionStatus = "incomplete";
+  failure = "";
+  try { await deps.subscribe(owner); }
+  catch (error) { failure = (error as { code?: string }).code ?? ""; }
+  assertEquals(failure, "withdrawal_not_canceled");
+  assertEquals(creations, 2);
+
+  subscriptionStatus = "canceled";
+  listedSubscriptions = [{ id: "sub-1", customerId: "cus-1", mode: "test", status: "incomplete", metadata: { coachId: owner.id } }];
+  const afterWithdrawal = await deps.subscribe(owner) as Snapshot;
+  assertEquals(afterWithdrawal.checkout?.subscriptionId, "sub-2");
+  assertEquals(afterWithdrawal.subscription.paidThrough, null);
+  assertEquals(account.withdrawal_closed_subscription_id, "sub-1");
+  assertEquals(creations, 3);
 });

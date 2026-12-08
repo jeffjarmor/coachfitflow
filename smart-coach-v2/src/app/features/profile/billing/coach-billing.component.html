@@ -393,11 +393,14 @@
             @if (request.resolved_at) {
               <div><dt>Fecha de resolución</dt><dd><time [attr.datetime]="request.resolved_at">{{ formatWithdrawalDate(request.resolved_at) }}</time> (Costa Rica)</dd></div>
             }
+            @if (request.access_ended_at; as accessEndedAt) {
+              <div><dt>Fin del acceso de esa suscripción</dt><dd><time [attr.datetime]="accessEndedAt">{{ formatWithdrawalDate(accessEndedAt) }}</time> (Costa Rica)</dd></div>
+            }
             @if (request.resolution_note) {
               <div><dt>Respuesta de Bonfire</dt><dd>{{ request.resolution_note }}</dd></div>
             }
           </dl>
-          @if (request.status === 'approved') {
+          @if (request.status === 'approved' && !request.access_ended_at) {
             <p class="quiet-copy">Bonfire gestiona el reintegro por el medio de pago original.</p>
           }
         }

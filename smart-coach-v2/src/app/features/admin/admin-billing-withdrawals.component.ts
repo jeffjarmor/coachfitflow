@@ -36,6 +36,9 @@ export class AdminBillingWithdrawalsComponent implements OnInit {
   protected readonly statusLabels: Record<CoachBillingWithdrawalStatus, string> = {
     pending: 'Pendiente', approved: 'Aprobada', rejected: 'Rechazada'
   };
+  protected readonly modeLabels = {
+    simulator: 'Simulador', onvo_test: 'ONVO de prueba', onvo_live: 'ONVO en producción'
+  };
   protected readonly refundReminder = 'Gestioná el reintegro por el medio de pago original y los cambios de la suscripción por separado.';
   protected readonly filter = signal<CoachBillingWithdrawalStatus>('pending');
   protected readonly filterLabel = computed(() => this.statusOptions.find(option => option.value === this.filter())?.label.toLocaleLowerCase('es'));
@@ -51,6 +54,9 @@ export class AdminBillingWithdrawalsComponent implements OnInit {
   protected readonly note = signal('');
   protected readonly saving = signal(false);
   protected readonly resolutionError = signal('');
+  protected readonly refundReference = signal('');
+  protected readonly refundReferenceValid = computed(() => /^[A-Za-z0-9][A-Za-z0-9_-]{2,199}$/.test(this.refundReference().trim()));
+  protected readonly onvoConfirmed = signal(false);
 
   ngOnInit(): void { void this.load(); }
 
@@ -86,6 +92,8 @@ export class AdminBillingWithdrawalsComponent implements OnInit {
     this.decision.set(null);
     this.note.set('');
     this.resolutionError.set('');
+    this.refundReference.set('');
+    this.onvoConfirmed.set(false);
     this.detail().nativeElement.showModal();
   }
 
@@ -127,6 +135,40 @@ export class AdminBillingWithdrawalsComponent implements OnInit {
         await this.load(0);
       } else {
         this.resolutionError.set('No pudimos guardar la resolución. Podés reintentar.');
+      }
+    } finally {
+      this.saving.set(false);
+    }
+  }
+
+  protected canCloseWithdrawal(request: AdminCoachBillingWithdrawalRequest): boolean {
+    return request.status === 'approved' && !request.access_ended_at && !!request.coach_id
+      && (request.billing_mode === 'onvo_test' || request.billing_mode === 'onvo_live');
+  }
+
+  protected async closeWithdrawal(): Promise<void> {
+    const request = this.selected();
+    if (!request || !this.canCloseWithdrawal(request) || this.saving() || !this.refundReferenceValid() || !this.onvoConfirmed()) return;
+
+    this.saving.set(true);
+    this.resolutionError.set('');
+    try {
+      const receipt = await this.service.close(request.id, this.refundReference().trim(), this.onvoConfirmed());
+      this.rows.update(rows => rows.map(row => row.id === receipt.id ? { ...row, ...receipt } : row));
+      this.detail().nativeElement.close();
+      this.feedback.set('Retracto cerrado. Finalizó el acceso a Pro de esta suscripción.');
+      this.listTitle().nativeElement.focus();
+    } catch (error) {
+      const code = error && typeof error === 'object' && 'code' in error ? error.code : null;
+      if (code === '55000' || code === 'P0002') {
+        this.detail().nativeElement.close();
+        this.feedback.set('El estado de la solicitud o de la suscripción cambió. Revisá el listado actualizado.');
+        this.listTitle().nativeElement.focus();
+        await this.load();
+      } else if (code === '23505') {
+        this.resolutionError.set('Ese ID de reembolso ya se usó en otra solicitud de ONVO. Revisá el ID e intentá de nuevo.');
+      } else {
+        this.resolutionError.set('No pudimos cerrar el retracto. Podés reintentar con el mismo ID de reembolso.');
       }
     } finally {
       this.saving.set(false);
