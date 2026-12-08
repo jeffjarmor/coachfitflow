@@ -68,6 +68,7 @@ export interface CoachBillingSnapshot {
   configured: boolean;
   canSubscribe?: boolean;
   paymentPendingSettlement?: boolean;
+  paymentPendingVerification?: boolean;
   configurationMessage?: string;
   publicKey: string | null;
   nextAction: null | { type: 'redirect_to_url'; url?: string } | { type: 'simulated_bank' }
@@ -127,16 +128,15 @@ export function billingState(snapshot: CoachBillingSnapshot): BillingState {
   if (!snapshot.configured) return 'setup';
   const subscription = snapshot.subscription;
   if (!subscription) return 'standard';
-  if (snapshot.paymentPendingSettlement) return 'payment_pending';
+  if (snapshot.paymentPendingSettlement || isOnvoPaymentPendingVerification(snapshot)) return 'payment_pending';
   if (snapshot.nextAction) {
     return 'action_required';
   }
-  if (subscription.cancelAtPeriodEnd && (subscription.status === 'active' || subscription.status === 'trialing')) {
-    return 'canceling';
-  }
   switch (subscription.status) {
     case 'active':
-    case 'trialing': return 'active';
+    case 'trialing':
+      if (snapshot.mode !== 'simulator' && !subscription.paidThrough) return 'payment_pending';
+      return subscription.cancelAtPeriodEnd ? 'canceling' : 'active';
     case 'past_due':
     case 'unpaid': return 'past_due';
     case 'canceled': return 'canceled';
@@ -172,8 +172,13 @@ export function matchesOnvoPublishableKey(mode: OnvoBillingMode, key: unknown): 
   return typeof key === 'string' && key.startsWith(prefix) && key.length > prefix.length && !/\s/.test(key);
 }
 
+export function isOnvoPaymentPendingVerification(snapshot: CoachBillingSnapshot | null): boolean {
+  return snapshot?.paymentPendingVerification === true || snapshot?.nextAction?.type === 'onvo_3ds';
+}
+
 export function getOnvoBillingCheckout(snapshot: CoachBillingSnapshot | null): CoachBillingCheckout | null {
   if (!snapshot?.configured || snapshot.paymentPendingSettlement || snapshot.mode === 'simulator'
+    || snapshot.paymentPendingVerification || snapshot.nextAction
     || snapshot.subscription?.status !== 'incomplete') return null;
   if (snapshot.mode === 'onvo_live' && snapshot.canSubscribe !== true) return null;
 
@@ -182,15 +187,6 @@ export function getOnvoBillingCheckout(snapshot: CoachBillingSnapshot | null): C
     && checkout.publishableKey === snapshot.publicKey && !!checkout.subscriptionId && !!checkout.customerId
     && checkout.subscriptionId === snapshot.subscription.id && checkout.customerId === snapshot.subscription.customerId
     ? checkout : null;
-}
-
-export function getOnvoBankAction(snapshot: CoachBillingSnapshot | null): { paymentIntentId: string; publishableKey: string } | null {
-  const checkout = getOnvoBillingCheckout(snapshot);
-  const action = snapshot?.nextAction;
-  if (!checkout || action?.type !== 'onvo_3ds' || typeof action.paymentIntentId !== 'string'
-    || !/^[A-Za-z0-9_-]{1,200}$/.test(action.paymentIntentId)) return null;
-
-  return { paymentIntentId: action.paymentIntentId, publishableKey: checkout.publishableKey };
 }
 
 export function checkoutCallbackAction(kind: 'success' | 'error'): 'reconcile' | 'show_error' {

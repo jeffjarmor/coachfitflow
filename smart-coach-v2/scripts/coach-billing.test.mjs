@@ -7,7 +7,6 @@ import {
   isLocalBillingEndpoint,
   checkoutCallbackAction,
   billingClientMode,
-  getOnvoBankAction,
   getOnvoBillingCheckout
 } from '../src/app/core/data/coach-billing.models.ts';
 
@@ -40,8 +39,11 @@ test('server snapshot state stays distinct for setup, action required, active, c
     nextAction: { type: 'simulated_bank' },
     subscription: { id: 'sub_1', status: 'incomplete', cancelAtPeriodEnd: false }
   })), 'action_required');
-  assert.equal(billingState(snapshot({ subscription: { id: 'sub_1', status: 'active', cancelAtPeriodEnd: false } })), 'active');
-  assert.equal(billingState(snapshot({ subscription: { id: 'sub_1', status: 'active', cancelAtPeriodEnd: true } })), 'canceling');
+  const active = { id: 'sub_1', status: 'active', cancelAtPeriodEnd: false, paidThrough: '2026-12-25' };
+  assert.equal(billingState(snapshot({ subscription: active })), 'active');
+  assert.equal(billingState(snapshot({ subscription: { ...active, cancelAtPeriodEnd: true } })), 'canceling');
+  assert.equal(billingState(snapshot({ subscription: { ...active, paidThrough: null } })), 'payment_pending');
+  assert.equal(billingState(snapshot({ mode: 'simulator', subscription: { ...active, paidThrough: null } })), 'active');
   assert.equal(billingState(snapshot({ subscription: { id: 'sub_1', status: 'past_due', cancelAtPeriodEnd: false } })), 'past_due');
 });
 
@@ -83,16 +85,21 @@ test('the real SDK mounts only for an invited coach with matching live payment d
   assert.deepEqual(getOnvoBillingCheckout({ ...live, mode: 'onvo_test', canSubscribe: undefined, checkout: testCheckout, publicKey: testKey }), testCheckout);
 });
 
-test('the bank verification SDK uses only the pending intent for the verified checkout', () => {
+test('pending verification prevents reopening checkout even with older ONVO snapshots', () => {
   const checkout = {
     mode: 'onvo_live', subscriptionId: 'live-sub', customerId: 'live-customer', publishableKey: 'onvo_live_publishable_key_example'
   };
-  const pending = snapshot({ mode: 'onvo_live', canSubscribe: true, publicKey: checkout.publishableKey, checkout,
-    subscription: { id: checkout.subscriptionId, customerId: checkout.customerId, status: 'incomplete' },
-    nextAction: { type: 'onvo_3ds', paymentIntentId: 'pending-intent' } });
-  assert.equal(billingState(pending), 'action_required');
-  assert.deepEqual(getOnvoBankAction(pending), { paymentIntentId: 'pending-intent', publishableKey: checkout.publishableKey });
-  assert.equal(getOnvoBankAction({ ...pending, canSubscribe: false }), null);
-  assert.equal(getOnvoBankAction({ ...pending, nextAction: { ...pending.nextAction, paymentIntentId: 'not/an/id' } }), null);
-  assert.equal(getOnvoBankAction({ ...pending, subscription: { ...pending.subscription, status: 'active' } }), null);
+  const current = snapshot({ mode: 'onvo_live', canSubscribe: true, publicKey: checkout.publishableKey, checkout,
+    subscription: { id: checkout.subscriptionId, customerId: checkout.customerId, status: 'incomplete' } });
+  for (const pending of [
+    { ...current, paymentPendingVerification: true },
+    { ...current, nextAction: { type: 'onvo_3ds', paymentIntentId: 'pending-intent' } }
+  ]) {
+    assert.equal(billingState(pending), 'payment_pending');
+    assert.equal(getOnvoBillingCheckout(pending), null);
+  }
+  const redirect = { ...current, nextAction: { type: 'redirect_to_url', url: 'https://test.example/bank' } };
+  assert.equal(billingState(redirect), 'action_required');
+  assert.equal(getOnvoBillingCheckout(redirect), null);
+  assert.equal(getOnvoBillingCheckout(current), checkout);
 });

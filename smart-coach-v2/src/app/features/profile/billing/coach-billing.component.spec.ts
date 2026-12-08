@@ -1,66 +1,123 @@
 import { TestBed } from '@angular/core/testing';
+import { provideRouter } from '@angular/router';
 import { AuthService } from '../../../core/auth/auth.service';
-import type { CoachBillingSnapshot } from '../../../core/data/coach-billing.models';
+import type { CoachBillingSnapshot, CoachBillingSubscription, OnvoBillingMode } from '../../../core/data/coach-billing.models';
 import { CoachBillingService } from '../../../core/data/coach-billing.service';
 import { CoachBillingWithdrawalService } from '../../../core/data/coach-billing-withdrawal.service';
-import { CoachDataService } from '../../../core/data/coach-data.service';
+import { CoachDataService, CoachProfile } from '../../../core/data/coach-data.service';
 import { CoachBillingComponent } from './coach-billing.component';
 
-describe('CoachBillingComponent bank verification', () => {
-  const originalSdk = window.ONVO;
+describe('CoachBillingComponent pending verification', () => {
+  const originalSdk = window.onvo;
+  const profile: CoachProfile = {
+    id: 'coach-1', name: 'Test Coach', email: 'coach@example.test', brandColor: '#123456',
+    role: 'coach', accountType: 'independent', coachPlan: 'standard'
+  };
+  const subscription: CoachBillingSubscription = {
+    id: 'sub-pro', status: 'incomplete', customerId: 'customer-pro', paymentMethodId: null,
+    currentPeriodStart: null, currentPeriodEnd: null, cancelAtPeriodEnd: false,
+    cancelAt: null, canceledAt: null, paidThrough: null
+  };
 
-  afterEach(() => { window.ONVO = originalSdk; });
+  afterEach(() => { window.onvo = originalSdk; });
 
-  it('resumes the same intent and waits for server confirmation before showing Pro', async () => {
-    const key = 'onvo_live_publishable_key_example';
-    const pending: CoachBillingSnapshot = {
-      mode: 'onvo_live', configured: true, canSubscribe: true, publicKey: key,
-      nextAction: { type: 'onvo_3ds', paymentIntentId: 'intent_pending' },
-      plan: { id: 'price-pro', name: 'Pro', amount: 1815, currency: 'USD', interval: 'month', intervalCount: 1 },
-      subscription: {
-        id: 'sub-pro', status: 'incomplete', customerId: 'customer-pro', paymentMethodId: null,
-        currentPeriodStart: null, currentPeriodEnd: null, cancelAtPeriodEnd: false,
-        cancelAt: null, canceledAt: null, paidThrough: null
-      },
-      paymentMethod: null, invoices: [],
-      checkout: { subscriptionId: 'sub-pro', customerId: 'customer-pro', publishableKey: key, mode: 'onvo_live' }
-    };
-    const handleNextAction = jasmine.createSpy('handleNextAction').and.resolveTo({});
-    const createOnvo = jasmine.createSpy('ONVO').and.returnValue({ handleNextAction });
-    window.ONVO = createOnvo;
-    const subscribe = jasmine.createSpy('subscribe');
-    const reconcile = jasmine.createSpy('reconcile').and.resolveTo(pending);
-    TestBed.configureTestingModule({ providers: [
-      { provide: AuthService, useValue: { user: () => null } },
-      { provide: CoachBillingService, useValue: { available: true, subscribe, reconcile } },
-      { provide: CoachBillingWithdrawalService, useValue: {} },
-      { provide: CoachDataService, useValue: {} }
-    ] });
-    const component = TestBed.runInInjectionContext(() => new CoachBillingComponent());
-    component.snapshot.set(pending);
-    component.view.set('bank');
+  for (const mode of ['onvo_live', 'onvo_test'] as const satisfies readonly OnvoBillingMode[]) {
+    it(`offers status only until ONVO allows checkout or confirms payment in ${mode}`, async () => {
+      const key = `${mode}_publishable_key_example`;
+      const checkout = { subscriptionId: subscription.id, customerId: subscription.customerId, publishableKey: key, mode };
+      const ready: CoachBillingSnapshot = {
+        mode, configured: true, ...(mode === 'onvo_live' ? { canSubscribe: true } : {}), publicKey: key,
+        nextAction: null,
+        plan: { id: 'price-pro', name: 'Pro', amount: 1815, currency: 'USD', interval: 'month', intervalCount: 1 },
+        subscription, paymentMethod: null, invoices: [], checkout
+      };
+      const stale: CoachBillingSnapshot = { ...ready, nextAction: { type: 'onvo_3ds', paymentIntentId: 'intent_pending' } };
+      const held: CoachBillingSnapshot = { ...ready, checkout: null, paymentPendingVerification: true };
+      const active: CoachBillingSnapshot = { ...ready, checkout: null, subscription: { ...subscription, status: 'active' } };
+      const subscribe = jasmine.createSpy('subscribe');
+      const reconcile = jasmine.createSpy('reconcile').and.resolveTo(stale);
+      const pay = jasmine.createSpy('pay').and.returnValue({ render: jasmine.createSpy('render') });
+      window.onvo = { pay };
+      TestBed.configureTestingModule({ providers: [
+        provideRouter([]),
+        { provide: AuthService, useValue: { user: () => null } },
+        { provide: CoachBillingService, useValue: { available: true, status: async () => stale, subscribe, reconcile } },
+        { provide: CoachBillingWithdrawalService, useValue: { currentSubscription: async () => null, listForCoach: async () => [] } },
+        { provide: CoachDataService, useValue: {} }
+      ] });
+      const fixture = TestBed.createComponent(CoachBillingComponent);
+      fixture.componentRef.setInput('profile', profile);
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.detectChanges();
+      const component = fixture.componentInstance;
+      const visibleActions = () => Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('button'),
+        button => button.textContent.trim());
+      const leaveHeldPayment = () => {
+        const back = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('button'))
+          .find(button => button.textContent.trim() === 'Volver a Facturación');
+        expect(back).toBeDefined();
+        back?.click();
+        fixture.detectChanges();
+        expect(component.view()).toBe('overview');
+        expect(component.state()).toBe('payment_pending');
+        expect(visibleActions()).toContain('Verificar estado del pago');
+        expect(visibleActions()).not.toContain('Continuar al pago');
+        expect(visibleActions()).not.toContain('Suscribirme a Pro');
+      };
 
-    await component.continueBankVerification();
+      expect(visibleActions()).toContain('Verificar estado del pago');
+      expect(visibleActions()).not.toContain('Continuar al pago');
+      expect(component.state()).toBe('payment_pending');
+      component.goToPaymentRetry();
+      expect(component.view()).toBe('overview');
 
-    expect(createOnvo).toHaveBeenCalledOnceWith(key);
-    expect(handleNextAction).toHaveBeenCalledOnceWith({ paymentIntentId: 'intent_pending' });
-    expect(reconcile).toHaveBeenCalledTimes(1);
-    expect(subscribe).not.toHaveBeenCalled();
-    expect(component.view()).toBe('bank');
+      reconcile.and.resolveTo(held);
+      await component.reconcile(true);
+      fixture.detectChanges();
+      expect(component.view()).toBe('confirming');
+      expect(visibleActions()).toContain('Verificar estado del pago');
+      expect(visibleActions()).not.toContain('Continuar al pago');
+      expect(visibleActions()).not.toContain('Continuar a la verificación bancaria');
+      expect(pay).not.toHaveBeenCalled();
 
-    reconcile.and.resolveTo({ ...pending, nextAction: null, paymentPendingSettlement: true });
-    await component.reconcile(true);
-    expect(component.view()).toBe('confirming');
-    expect(component.canResumeCheckout).toBeFalse();
-    expect(component.statusLabel()).toBe('Pago recibido');
+      leaveHeldPayment();
+      await component.reconcile();
+      expect(component.view()).toBe('confirming');
+      expect(component.snapshot()).toBe(held);
 
-    const active = { ...pending, nextAction: null, subscription: { ...pending.subscription, status: 'active' } };
-    reconcile.and.resolveTo(active);
-    await component.reconcile();
-    expect(component.view()).toBe('confirming');
+      reconcile.and.resolveTo({
+        ...ready, checkout: null, paymentPendingSettlement: true,
+        subscription: { ...subscription, status: 'canceled' }
+      });
+      await component.reconcile(true);
+      fixture.detectChanges();
+      expect(component.view()).toBe('confirming');
+      expect(component.statusLabel()).toBe('Pago recibido');
+      leaveHeldPayment();
+      expect(component.statusLabel()).toBe('Pago recibido');
+      expect(pay).not.toHaveBeenCalled();
 
-    reconcile.and.resolveTo({ ...active, subscription: { ...active.subscription, paidThrough: '2026-12-25' } });
-    await component.reconcile();
-    expect(component.view()).toBe('confirmed');
-  });
+      reconcile.and.resolveTo(ready);
+      await component.reconcile();
+      fixture.detectChanges();
+      expect(visibleActions()).toContain('Continuar al pago');
+      expect(component.view()).toBe('confirming');
+      await component.reconcile(true);
+      fixture.detectChanges();
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+      expect(component.view()).toBe('payment');
+      expect(pay).toHaveBeenCalledOnceWith(jasmine.objectContaining({ paymentType: 'subscription', subscriptionId: subscription.id }));
+
+      reconcile.and.resolveTo(active);
+      await component.reconcile();
+      expect(component.view()).toBe('confirming');
+      expect(component.state()).toBe('payment_pending');
+
+      reconcile.and.resolveTo({ ...active, subscription: { ...subscription, status: 'active', paidThrough: '2026-12-25' } });
+      await component.reconcile();
+      expect(component.view()).toBe('confirmed');
+      expect(subscribe).not.toHaveBeenCalled();
+    });
+  }
 });
