@@ -12,7 +12,7 @@ export type BillingAction =
   | { action: "reconcile" }
   | { action: "cancel" }
   | { action: "prepare-schedule" }
-  | { action: "schedule-subscription"; paymentMethodId: string; startDate: string; priceId: string }
+  | { action: "schedule-subscription"; paymentMethodId: string; startDate: string; priceId: string; amount?: number; currency?: string }
   | { action: "cancel-schedule" }
   | { action: "change-payment-method"; paymentMethodId: string }
   | { action: "simulate"; scenario: "success" | "decline" | "requires_action" | "renewal_failed" };
@@ -78,13 +78,20 @@ function parseAction(value: unknown): BillingAction | null {
         && typeof body.paymentMethodId === "string" && /^[A-Za-z0-9_-]{3,200}$/.test(body.paymentMethodId)
         ? { action: body.action, paymentMethodId: body.paymentMethodId }
         : null;
-    case "schedule-subscription":
-      return hasOnlyKeys(body, ["action", "paymentMethodId", "startDate", "priceId"])
+    case "schedule-subscription": {
+      const hasTerms = Object.hasOwn(body, "amount") || Object.hasOwn(body, "currency");
+      const amount = typeof body.amount === "number" || (typeof body.amount === "string" && /^\d+$/.test(body.amount))
+        ? Number(body.amount) : NaN;
+      const currency = typeof body.currency === "string" && /^[A-Z]{3}$/.test(body.currency) ? body.currency : null;
+      return hasOnlyKeys(body, ["action", "paymentMethodId", "startDate", "priceId", "amount", "currency"])
         && typeof body.paymentMethodId === "string" && /^[A-Za-z0-9_-]{3,200}$/.test(body.paymentMethodId)
         && typeof body.startDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(body.startDate)
         && typeof body.priceId === "string" && /^[A-Za-z0-9_-]{3,200}$/.test(body.priceId)
-        ? { action: body.action, paymentMethodId: body.paymentMethodId, startDate: body.startDate, priceId: body.priceId }
+        && (!hasTerms || (Number.isSafeInteger(amount) && amount > 0 && currency !== null))
+        ? { action: body.action, paymentMethodId: body.paymentMethodId, startDate: body.startDate, priceId: body.priceId,
+          ...(hasTerms && currency ? { amount, currency } : {}) }
         : null;
+    }
     case "simulate":
       return hasOnlyKeys(body, ["action", "scenario"])
         && ["success", "decline", "requires_action", "renewal_failed"].includes(String(body.scenario))
@@ -163,7 +170,7 @@ export function createCoachBillingHandler(deps: CoachBillingHandlerDependencies)
 }
 
 function requireScheduleAction<T>(action: T | undefined): T {
-  if (!action) throw new BillingRequestError(403, "schedule_not_available", "La programación solo está disponible en ONVO Test local.");
+  if (!action) throw new BillingRequestError(403, "schedule_not_available", "La programación no está disponible en este entorno.");
   return action;
 }
 

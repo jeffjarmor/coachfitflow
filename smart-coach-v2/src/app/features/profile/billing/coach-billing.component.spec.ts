@@ -21,78 +21,86 @@ describe('CoachBillingComponent', () => {
 
   afterEach(() => { window.onvo = originalSdk; });
 
-  it('programs the price and date the coach reviewed and refreshes uncertain schedules before retrying', async () => {
-    const eligible: CoachBillingSnapshot = {
-      mode: 'onvo_test', configured: true, publicKey: 'onvo_test_publishable_key_example', nextAction: null,
-      plan: { id: 'price-pro', name: 'Pro', amount: 1815, currency: 'USD', interval: 'month', intervalCount: 1 },
-      subscription: null, paymentMethod: null, invoices: [], checkout: null,
-      scheduledStartDate: '2099-12-31'
-    };
-    const prepared = { ...eligible, scheduleCustomerId: 'customer-pro' };
-    const pending: CoachBillingSnapshot = { ...eligible, schedule: { status: 'pending', startDate: '2099-12-31' } };
-    const scheduled: CoachBillingSnapshot = { ...pending, schedule: { status: 'not_started', startDate: '2099-12-31' } };
-    const status = jasmine.createSpy('status').and.resolveTo(eligible);
-    const tokenizeTestCard = jasmine.createSpy('tokenizeTestCard').and.resolveTo('pm-pro');
-    const scheduleSubscription = jasmine.createSpy('scheduleSubscription').and.resolveTo(pending);
-    const cancelSchedule = jasmine.createSpy('cancelSchedule').and.resolveTo(eligible);
-    const subscribe = jasmine.createSpy('subscribe');
-    TestBed.configureTestingModule({ providers: [
-      provideRouter([]),
-      { provide: AuthService, useValue: { user: () => null } },
-      {
-        provide: CoachBillingService,
-        useValue: {
-          available: true, status, prepareSchedule: async () => prepared, tokenizeTestCard, scheduleSubscription,
-          cancelSchedule, subscribe
-        }
-      },
-      { provide: CoachBillingWithdrawalService, useValue: { currentSubscription: async () => null, listForCoach: async () => [] } },
-      { provide: CoachDataService, useValue: {} }
-    ] });
-    const fixture = TestBed.createComponent(CoachBillingComponent);
-    const component = fixture.componentInstance;
-    fixture.componentRef.setInput('profile', { ...profile, coachPlan: 'paid', nextPlanPaymentDate: '2099-12-30' });
-    fixture.detectChanges();
-    await fixture.whenStable();
-    fixture.detectChanges();
-    const panel = fixture.nativeElement as HTMLElement;
-    const actions = () => Array.from(panel.querySelectorAll('button'), button => button.textContent.trim());
+  for (const mode of ['onvo_test', 'onvo_live'] as const) {
+    it(`programs the reviewed date and price, and manages existing schedules in ${mode}`, async () => {
+      const eligible: CoachBillingSnapshot = {
+        mode, configured: true, publicKey: `${mode}_publishable_key_example`, nextAction: null,
+        plan: { id: 'price-pro', name: 'Pro', amount: 1815, currency: 'USD', interval: 'month', intervalCount: 1 },
+        subscription: null, paymentMethod: null, invoices: [], checkout: null,
+        scheduledStartDate: '2099-12-31', canScheduleSubscription: true
+      };
+      const prepared = { ...eligible, scheduleCustomerId: 'customer-pro' };
+      const pending: CoachBillingSnapshot = { ...eligible, schedule: { status: 'pending', startDate: '2099-12-31' } };
+      const scheduled: CoachBillingSnapshot = {
+        ...pending, canScheduleSubscription: false, canSubscribe: false,
+        schedule: { status: 'not_started', startDate: '2099-12-31' }
+      };
+      const status = jasmine.createSpy('status').and.resolveTo(eligible);
+      const tokenizeScheduleCard = jasmine.createSpy('tokenizeScheduleCard').and.resolveTo('pm-pro');
+      const scheduleSubscription = jasmine.createSpy('scheduleSubscription').and.resolveTo(pending);
+      const cancelSchedule = jasmine.createSpy('cancelSchedule').and.resolveTo(eligible);
+      const subscribe = jasmine.createSpy('subscribe');
+      TestBed.configureTestingModule({ providers: [
+        provideRouter([]),
+        { provide: AuthService, useValue: { user: () => null } },
+        {
+          provide: CoachBillingService,
+          useValue: {
+            available: true, status, prepareSchedule: async () => prepared, tokenizeScheduleCard, scheduleSubscription,
+            cancelSchedule, subscribe
+          }
+        },
+        { provide: CoachBillingWithdrawalService, useValue: { currentSubscription: async () => null, listForCoach: async () => [] } },
+        { provide: CoachDataService, useValue: {} }
+      ] });
+      const fixture = TestBed.createComponent(CoachBillingComponent);
+      const component = fixture.componentInstance;
+      fixture.componentRef.setInput('profile', { ...profile, coachPlan: 'paid', nextPlanPaymentDate: '2099-12-30' });
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.detectChanges();
+      const panel = fixture.nativeElement as HTMLElement;
+      const actions = () => Array.from(panel.querySelectorAll('button'), button => button.textContent.trim());
 
-    expect(actions()).toContain('Programar suscripción');
-    expect(actions()).not.toContain('Suscribirme a Pro');
-    await component.prepareSchedule();
-    fixture.detectChanges();
-    expect(panel.textContent).toContain('31 de diciembre de 2099');
-    expect(panel.textContent).toContain('Hoy no se hará ningún cobro');
+      expect(actions()).toContain('Programar suscripción');
+      expect(actions()).not.toContain('Suscribirme a Pro');
+      await component.prepareSchedule();
+      fixture.detectChanges();
+      expect(panel.textContent).toContain('31 de diciembre de 2099');
+      expect(panel.textContent).toContain('Hoy no se hará ningún cobro');
+      expect(panel.textContent).toContain('por mes');
+      expect(panel.textContent).toMatch(/18[,.]15/);
+      expect(panel.textContent?.includes('tarjeta de prueba')).toBe(mode === 'onvo_test');
 
-    const form = panel.querySelector('form')!;
-    await component.confirmSchedule(new SubmitEvent('submit'), form);
-    fixture.detectChanges();
-    expect(tokenizeTestCard).toHaveBeenCalledOnceWith(form, prepared, 'customer-pro', jasmine.objectContaining({ id: profile.id }));
-    expect(scheduleSubscription).toHaveBeenCalledOnceWith('pm-pro', '2099-12-31', 'price-pro');
-    expect(panel.textContent).toContain('Programación en verificación');
-    expect(actions()).not.toContain('Programar suscripción');
-    expect(actions()).not.toContain('Cancelar programación');
+      const form = panel.querySelector('form')!;
+      await component.confirmSchedule(new SubmitEvent('submit'), form);
+      fixture.detectChanges();
+      expect(tokenizeScheduleCard).toHaveBeenCalledOnceWith(form, prepared, jasmine.objectContaining({ id: profile.id }));
+      expect(scheduleSubscription).toHaveBeenCalledOnceWith('pm-pro', prepared);
+      expect(panel.textContent).toContain('Programación en verificación');
+      expect(actions()).not.toContain('Programar suscripción');
+      expect(actions()).not.toContain('Cancelar programación');
 
-    status.and.resolveTo(scheduled);
-    await component.refreshSchedule();
-    fixture.detectChanges();
-    expect(panel.textContent).toContain('Primer cobro programado');
-    expect(actions()).toContain('Cancelar programación');
-    component.startScheduleCancellation();
-    fixture.detectChanges();
-    expect(panel.textContent).toContain('¿Cancelar el cobro programado?');
-    await component.confirmScheduleCancellation();
-    fixture.detectChanges();
-    expect(cancelSchedule).toHaveBeenCalledTimes(1);
-    expect(panel.textContent).toContain('Cancelamos el cobro programado');
-    expect(panel.querySelector('.plan-name')?.textContent?.trim()).toBe('Pro');
-    expect(subscribe).not.toHaveBeenCalled();
+      status.and.resolveTo(scheduled);
+      await component.refreshSchedule();
+      fixture.detectChanges();
+      expect(panel.textContent).toContain('Primer cobro programado');
+      expect(actions()).toContain('Cancelar programación');
+      component.startScheduleCancellation();
+      fixture.detectChanges();
+      expect(panel.textContent).toContain('¿Cancelar el cobro programado?');
+      await component.confirmScheduleCancellation();
+      fixture.detectChanges();
+      expect(cancelSchedule).toHaveBeenCalledTimes(1);
+      expect(panel.textContent).toContain('Cancelamos el cobro programado');
+      expect(panel.querySelector('.plan-name')?.textContent?.trim()).toBe('Pro');
+      expect(subscribe).not.toHaveBeenCalled();
 
-    component.snapshot.set({ ...eligible, mode: 'onvo_live', canSubscribe: true });
-    fixture.detectChanges();
-    expect(actions()).not.toContain('Programar suscripción');
-  });
+      component.snapshot.set({ ...eligible, canScheduleSubscription: false });
+      fixture.detectChanges();
+      expect(actions()).not.toContain('Programar suscripción');
+    });
+  }
 
   it('shows Standard and allows a new subscription after a withdrawal ends paid access', async () => {
     const closed: CoachBillingSnapshot = {

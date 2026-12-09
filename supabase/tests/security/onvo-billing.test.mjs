@@ -3,7 +3,10 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
 const migration = await readFile(new URL('../../migrations/20261104021802_onvo_trainer_billing.sql', import.meta.url), 'utf8');
+const withdrawalMigration = await readFile(new URL('../../migrations/20261113014552_coach_billing_withdrawal_requests.sql', import.meta.url), 'utf8');
+const liveBillingMigration = await readFile(new URL('../../migrations/20261125184836_onvo_live_coach_billing.sql', import.meta.url), 'utf8');
 const scheduleMigration = await readFile(new URL('../../migrations/20261209164915_schedule_onvo_test_subscription.sql', import.meta.url), 'utf8');
+const liveScheduleMigration = await readFile(new URL('../../migrations/20261209180106_enable_onvo_live_subscription_schedules.sql', import.meta.url), 'utf8');
 const handler = await readFile(new URL('../../functions/_shared/coach-billing/handler.ts', import.meta.url), 'utf8');
 const runtime = await readFile(new URL('../../functions/_shared/coach-billing/runtime.ts', import.meta.url), 'utf8');
 const webhook = await readFile(new URL('../../functions/_shared/coach-billing/webhook.ts', import.meta.url), 'utf8');
@@ -83,7 +86,7 @@ test('paid renewal projection is monotonic and stale failures cannot revoke paid
   assert.doesNotMatch(migration, /drop trigger if exists protect_coach_authorization_fields/i);
 });
 
-test('schedule persistence requires complete ONVO test metadata and preserves existing paid access', async () => {
+test('ONVO Live schedule migration preserves Test schedules, write barriers, and existing paid access', async () => {
   const { PGlite } = await import(process.env.PGLITE_MODULE || '@electric-sql/pglite');
   const db = new PGlite();
   try {
@@ -93,12 +96,15 @@ test('schedule persistence requires complete ONVO test metadata and preserves ex
       create role service_role bypassrls;
       create schema auth;
       create function auth.uid() returns uuid language sql stable as $$ select null::uuid $$;
+      create function public.is_admin() returns boolean language sql stable as $$ select false $$;
       create table public.coaches (
         id uuid primary key, role text not null, account_type text not null,
         coach_plan text, next_plan_payment_date date
       );
     `);
     await db.exec(migration);
+    await db.exec(withdrawalMigration);
+    await db.exec(liveBillingMigration);
     const owner = '00000000-0000-0000-0000-000000000001';
     const other = '00000000-0000-0000-0000-000000000002';
     await db.query(`
@@ -125,11 +131,23 @@ test('schedule persistence requires complete ONVO test metadata and preserves ex
     await db.query(savePending, [owner]);
     await db.query(`update public.coach_billing_accounts set onvo_schedule_id = 'schedule-one' where coach_id = $1`, [owner]);
 
-    await db.query(`update public.coach_billing_accounts set mode = 'onvo_test' where coach_id = $1`, [other]);
+    await db.query(`update public.coach_billing_accounts set mode = 'onvo_live' where coach_id = $1`, [other]);
+    await assert.rejects(db.query(savePending, [other]), { code: '23514' });
+    const before = await db.query(`select * from public.coach_billing_accounts order by coach_id`);
+    await db.exec(liveScheduleMigration);
+    assert.deepEqual((await db.query(`select * from public.coach_billing_accounts order by coach_id`)).rows, before.rows);
+
     await db.query(savePending, [other]);
     await assert.rejects(db.query(`
       update public.coach_billing_accounts set onvo_schedule_id = 'schedule-one' where coach_id = $1
     `, [other]), { code: '23505' });
+    await db.query(`update public.coach_billing_accounts set onvo_schedule_id = 'live-schedule' where coach_id = $1`, [other]);
+    await assert.rejects(db.query(`
+      update public.coach_billing_accounts set mode = 'simulator' where coach_id = $1
+    `, [other]), { code: '23514' });
+    await assert.rejects(db.query(`
+      update public.coach_billing_accounts set customer_id = null where coach_id = $1
+    `, [other]), { code: '23514' });
 
     await db.exec('set role authenticated');
     await assert.rejects(db.query(savePending, [owner]), { code: '42501' });
