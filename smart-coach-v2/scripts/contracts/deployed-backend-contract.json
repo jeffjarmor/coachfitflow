@@ -3,7 +3,7 @@
   "metadataOnly": true,
   "target": "deployed-production",
   "projectId": "bzhqprxolseyxuuwodqs",
-  "reviewedAt": "2026-11-25",
+  "reviewedAt": "2026-12-08",
   "migrations": [
     {
       "version": "20260323211831",
@@ -284,6 +284,10 @@
     {
       "version": "20261125190151",
       "name": "onvo_signed_subscription_webhook"
+    },
+    {
+      "version": "20261208212611",
+      "name": "close_coach_billing_withdrawal"
     }
   ],
   "functions": [
@@ -376,6 +380,12 @@
       "name": "claim_coach_billing_operation",
       "arguments": "p_coach_id uuid, p_action text",
       "executableByAuthenticated": false
+    },
+    {
+      "schema": "public",
+      "name": "close_coach_billing_withdrawal",
+      "arguments": "p_request_id uuid, p_refund_reference text, p_onvo_cancelled boolean",
+      "executableByAuthenticated": true
     },
     {
       "schema": "public",
