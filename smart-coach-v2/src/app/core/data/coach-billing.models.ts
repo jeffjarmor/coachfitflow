@@ -67,6 +67,9 @@ export interface CoachBillingSnapshot {
   mode: BillingMode;
   configured: boolean;
   canSubscribe?: boolean;
+  scheduledStartDate?: string;
+  schedule?: { status: 'not_started' | 'activating' | 'error' | 'pending'; startDate: string } | null;
+  scheduleCustomerId?: string | null;
   paymentPendingSettlement?: boolean;
   paymentPendingVerification?: boolean;
   configurationMessage?: string;
@@ -179,6 +182,7 @@ export function isOnvoPaymentPendingVerification(snapshot: CoachBillingSnapshot 
 export function getOnvoBillingCheckout(snapshot: CoachBillingSnapshot | null): CoachBillingCheckout | null {
   if (!snapshot?.configured || snapshot.paymentPendingSettlement || snapshot.mode === 'simulator'
     || snapshot.paymentPendingVerification || snapshot.nextAction
+    || snapshot.schedule
     || snapshot.subscription?.status !== 'incomplete') return null;
   if (snapshot.mode === 'onvo_live' && snapshot.canSubscribe !== true) return null;
 

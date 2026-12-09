@@ -1,5 +1,6 @@
 import {
   createRuntimeDependencies,
+  firstAutomaticChargeAt,
   hasActiveLegacyPaidAccess,
   invoiceMatchesSubscription,
   paymentIntentConfirmsInvoice,
@@ -82,6 +83,46 @@ Deno.test("active legacy Pro access blocks overlapping billing through its exist
   assertEquals(hasActiveLegacyPaidAccess("paid", "2026-11-02", "2026-11-03"), false);
   assertEquals(hasActiveLegacyPaidAccess("standard", "2026-11-30", "2026-11-03"), false);
   assertEquals(hasActiveLegacyPaidAccess("paid", null, "2026-11-03"), false);
+});
+
+Deno.test("a manual Pro renewal starts after the inclusive Costa Rica date", () => {
+  const owner = { id: "coach-1", name: null, email: null, coachPlan: "paid", nextPlanPaymentDate: "2026-12-30" };
+  const beforeMidnight = new Date("2026-12-31T05:59:59.000Z");
+  assertEquals(firstAutomaticChargeAt(owner, beforeMidnight), "2026-12-31T06:00:00.000Z");
+  assertEquals(firstAutomaticChargeAt(owner, new Date("2026-12-31T06:00:00.000Z")), null);
+  assertEquals(firstAutomaticChargeAt({ ...owner, nextPlanPaymentDate: "2026-12-31" }, beforeMidnight), "2027-01-01T06:00:00.000Z");
+  assertEquals(firstAutomaticChargeAt({ ...owner, nextPlanPaymentDate: "2027-02-30" }, beforeMidnight), null);
+  assertEquals(firstAutomaticChargeAt({ ...owner, coachPlan: "standard" }, beforeMidnight), null);
+});
+
+Deno.test("scheduled enrollments reject live, hosted test and test projects with live keys before network access", async () => {
+  const base = {
+    SUPABASE_URL: "http://127.0.0.1:54321",
+    COACH_BILLING_MODE: "onvo_test",
+    ONVO_SECRET_KEY: "onvo_test_secret_key_fixture",
+    ONVO_PUBLISHABLE_KEY: "onvo_test_publishable_key_fixture",
+    ONVO_PRICE_ID: "price_fixture",
+  };
+  const restrictedEnvironments: Record<string, string>[] = [
+    { SUPABASE_URL: "https://stage.supabase.co" },
+    { COACH_BILLING_MODE: "onvo_live" },
+    { ONVO_SECRET_KEY: "onvo_live_secret_key_fixture" },
+    { DENO_DEPLOYMENT_ID: "hosted" },
+  ];
+  for (const changes of restrictedEnvironments) {
+    let calls = 0;
+    const runtime = createRuntimeDependencies({ ...base, ...changes }, () => {
+      calls++;
+      return Promise.reject(new Error("unexpected request"));
+    });
+    try {
+      await runtime.prepareSchedule!({ id: "coach-1", email: null, name: null });
+      throw new Error("expected local-only rejection");
+    } catch (error) {
+      assertEquals((error as { code?: string }).code, "schedule_not_available");
+    }
+    assertEquals(calls, 0);
+  }
 });
 
 Deno.test("invoice reconciliation requires matching test subscription, customer, and paid intent", () => {

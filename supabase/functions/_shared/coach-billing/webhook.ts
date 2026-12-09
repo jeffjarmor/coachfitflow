@@ -8,7 +8,8 @@ export type OnvoSignedBillingEvent = {
   type:
     | "payment_intent.succeeded"
     | "subscription_renewal.succeeded"
-    | "subscription_renewal.failed";
+    | "subscription_renewal.failed"
+    | "subscription_schedule.activated";
   accountId: string;
   mode: OnvoMode;
   createdAt: string;
@@ -233,14 +234,15 @@ function createSignedWebhookHandler(deps: SignedWebhookDependencies) {
     if (
       type !== "payment_intent.succeeded" &&
       type !== "subscription_renewal.succeeded" &&
-      type !== "subscription_renewal.failed"
+      type !== "subscription_renewal.failed" &&
+      type !== "subscription_schedule.activated"
     ) {
       return json(200, { received: true, ignored: true });
     }
     if (
       data?.object !== (type === "payment_intent.succeeded"
         ? "payment_intent"
-        : "subscription_renewal")
+        : type === "subscription_schedule.activated" ? "subscription_schedule" : "subscription_renewal")
     ) {
       return webhookError(
         400,

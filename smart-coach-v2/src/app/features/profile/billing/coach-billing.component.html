@@ -70,10 +70,38 @@
           }
         </section>
 
-        @if (state() === 'standard' || state() === 'setup' || state() === 'legacy' || state() === 'canceled') {
+        @if (schedule || scheduleNeedsRefresh()) {
+          <section class="billing-card payment-method-card" aria-labelledby="billing-schedule-title">
+            @if (scheduleNeedsRefresh() || schedule?.status === 'activating' || schedule?.status === 'pending') {
+              <h3 id="billing-schedule-title">Programación en verificación</h3>
+              <p class="quiet-copy">Consultá el estado del primer cobro aquí.</p>
+            } @else if (schedule?.status === 'error') {
+              <h3 id="billing-schedule-title">Problema al iniciar la suscripción</h3>
+              <p class="quiet-copy">ONVO no pudo iniciar la suscripción programada.</p>
+            } @else {
+              <h3 id="billing-schedule-title">Primer cobro programado</h3>
+              <p class="quiet-copy">El cobro mensual se iniciará automáticamente.</p>
+            }
+            @if (schedule; as upcoming) {
+              <dl class="detail-list"><div><dt>Fecha del primer intento</dt><dd><time [attr.datetime]="upcoming.startDate">{{ formatDate(upcoming.startDate) }}</time></dd></div></dl>
+            }
+            <div class="scenario-list">
+              <button class="billing-button secondary" type="button" (click)="refreshSchedule()" [disabled]="busy()">{{ busy() ? 'Consultando…' : 'Consultar estado' }}</button>
+              @if (canCancelSchedule) {
+                <button class="billing-button danger-outline" type="button" (click)="startScheduleCancellation()" [disabled]="busy()">Cancelar programación</button>
+              }
+            </div>
+          </section>
+        } @else if (state() === 'standard' || state() === 'setup' || state() === 'legacy' || state() === 'canceled') {
           <article class="billing-card upgrade-card">
             <p class="eyebrow">{{ proPlanName }}</p>
-            @if (state() === 'legacy' || (state() === 'canceled' && hasCurrentProAccess())) {
+            @if (canScheduleSubscription) {
+              <h4>Programá el cobro mensual</h4>
+              <p>Dejá lista tu tarjeta durante el período que ya pagaste.</p>
+              <span class="price-value">{{ formattedPrice }}</span>
+              <span class="price-period">{{ formattedInterval }} a partir del {{ formatDate(snapshot()!.scheduledStartDate) }}</span>
+              <button class="btn btn-primary" type="button" (click)="prepareSchedule()" [disabled]="busy()">{{ busy() ? 'Preparando…' : 'Programar suscripción' }}</button>
+            } @else if (state() === 'legacy' || (state() === 'canceled' && hasCurrentProAccess())) {
               <h4>Pro ya está activo</h4>
               <p>{{ state() === 'legacy' ? 'Tu acceso actual aún no tiene renovación automática. Puedes suscribirte cuando termine el período que ya pagaste.' : 'Tu suscripción se canceló, pero conservas el acceso durante el período que ya pagaste. Puedes suscribirte de nuevo cuando termine el acceso.' }}</p>
               <span class="price-value">{{ formatDate(state() === 'legacy' ? profile.nextPlanPaymentDate : paidThrough) }}</span>
@@ -166,6 +194,42 @@
         <p class="quiet-copy">Podrás revisar los datos de pago antes de suscribirte. Tu acceso a Pro se activa cuando se confirma el pago.</p>
         <p class="quiet-copy">Si te corresponde el derecho de retracto, podés ejercerlo dentro de los 8 días hábiles siguientes a que recibamos tu aceptación de la contratación. Consultá el trámite en los <a routerLink="/terminos" target="_blank" rel="noopener">Términos del servicio</a>.</p>
         <button class="billing-button primary" type="button" (click)="continueToPayment()" [disabled]="busy() || !snapshot()!.configured">{{ busy() ? 'Preparando el pago…' : 'Continuar al pago' }}</button>
+      </article>
+    }
+
+    @if (view() === 'schedule') {
+      <div class="flow-heading">
+        <button class="back-action" type="button" (click)="backToOverview()" [disabled]="busy()">Volver a Facturación</button>
+        <h3 #scheduleHeading tabindex="-1">Programá tu suscripción a Pro</h3>
+        <p>Ingresá una tarjeta de prueba de ONVO. Hoy no se hará ningún cobro.</p>
+      </div>
+      <article class="billing-card payment-card">
+        <form (submit)="confirmSchedule($event, scheduleForm)" #scheduleForm [attr.aria-busy]="busy()" autocomplete="on">
+          <div class="order-summary"><strong>{{ proPlanName }}</strong><span>{{ formattedPrice }} · {{ formattedInterval }}</span></div>
+          <div class="review-row">
+            <span>Fecha del primer intento</span>
+            <strong><time [attr.datetime]="snapshot()!.scheduledStartDate">{{ formatDate(snapshot()!.scheduledStartDate) }}</time> (Costa Rica)</strong>
+          </div>
+          <ng-container [ngTemplateOutlet]="cardFields" />
+          <p class="legal-copy">Al programar la suscripción, autorizás los cobros automáticos por el monto y con la frecuencia indicados. Los datos de la tarjeta se envían a ONVO.</p>
+          <p class="legal-copy">Consultá las condiciones de la suscripción en los <a routerLink="/terminos" target="_blank" rel="noopener">Términos del servicio</a>.</p>
+          @if (cardError()) { <p class="billing-message is-error" role="alert">{{ cardError() }}</p> }
+          <button class="billing-button primary" type="submit" [disabled]="busy()">{{ busy() ? 'Programando…' : 'Confirmar programación' }}</button>
+        </form>
+      </article>
+    }
+
+    @if (view() === 'cancel_schedule') {
+      <div class="flow-heading">
+        <button class="back-action" type="button" (click)="backToOverview()" [disabled]="busy()">Volver a Facturación</button>
+        <h3 #scheduleHeading tabindex="-1">¿Cancelar el cobro programado?</h3>
+      </div>
+      <article class="billing-card state-card">
+        <p>El cobro previsto para el {{ formatDate(schedule?.startDate) }} se cancelará. Podés usar Pro hasta que termine el período ya pagado.</p>
+        <div class="scenario-list">
+          <button class="billing-button secondary" type="button" (click)="backToOverview()" [disabled]="busy()">Mantener programación</button>
+          <button class="billing-button danger-outline" type="button" (click)="confirmScheduleCancellation()" [disabled]="busy()">{{ busy() ? 'Cancelando…' : 'Confirmar cancelación' }}</button>
+        </div>
       </article>
     }
 
@@ -301,20 +365,7 @@
         } @else {
           <form (submit)="replacePaymentMethod($event, replacementForm)" #replacementForm autocomplete="on">
             <h4>Nuevo método de pago</h4>
-            <label for="billing-cardholder">Nombre en la tarjeta</label>
-            <input id="billing-cardholder" name="holderName" autocomplete="cc-name" maxlength="100" required>
-            <label for="billing-card-number">Número de tarjeta</label>
-            <input id="billing-card-number" name="cardNumber" inputmode="numeric" autocomplete="cc-number" maxlength="23" required>
-            <div class="card-fields">
-              <div>
-                <label for="billing-card-expiry">Fecha de vencimiento</label>
-                <div class="month-field">
-                  <input #expiry id="billing-card-expiry" name="expiry" type="month" autocomplete="cc-exp" placeholder="AAAA-MM" required>
-                  <app-month-calendar [field]="expiry" />
-                </div>
-              </div>
-              <div><label for="billing-card-code">Código de seguridad</label><input id="billing-card-code" name="securityCode" inputmode="numeric" autocomplete="cc-csc" maxlength="4" required></div>
-            </div>
+            <ng-container [ngTemplateOutlet]="cardFields" />
             @if (cardError()) { <p class="billing-message is-error" role="alert">{{ cardError() }}</p> }
             <p class="legal-copy">Los datos de la tarjeta se envían directamente a ONVO. Zummith no los guarda.</p>
             <div class="payment-provider"><span class="provider-mark" aria-hidden="true">ONVO</span><span>Pagos procesados de forma segura por ONVO</span></div>
@@ -366,6 +417,26 @@
       </article>
     }
   }
+
+  <ng-template #cardFields>
+    <label for="billing-cardholder">Nombre en la tarjeta</label>
+    <input id="billing-cardholder" name="holderName" autocomplete="cc-name" maxlength="100" required>
+    <label for="billing-card-number">Número de tarjeta</label>
+    <input id="billing-card-number" name="cardNumber" inputmode="numeric" autocomplete="cc-number" maxlength="23" required>
+    <div class="card-fields">
+      <div>
+        <label for="billing-card-expiry">Fecha de vencimiento</label>
+        <div class="month-field">
+          <input #expiry id="billing-card-expiry" name="expiry" type="month" autocomplete="cc-exp" placeholder="AAAA-MM" required>
+          <app-month-calendar [field]="expiry" />
+        </div>
+      </div>
+      <div>
+        <label for="billing-card-code">Código de seguridad</label>
+        <input id="billing-card-code" name="securityCode" inputmode="numeric" autocomplete="cc-csc" maxlength="4" required>
+      </div>
+    </div>
+  </ng-template>
 
   @if (view() === 'overview') {
     @if (withdrawalError() || withdrawalNotice() || withdrawalSubscriptionChanged() || canRequestWithdrawal() || withdrawalRequests().length) {

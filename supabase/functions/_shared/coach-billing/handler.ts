@@ -11,6 +11,9 @@ export type BillingAction =
   | { action: "subscribe" }
   | { action: "reconcile" }
   | { action: "cancel" }
+  | { action: "prepare-schedule" }
+  | { action: "schedule-subscription"; paymentMethodId: string; startDate: string; priceId: string }
+  | { action: "cancel-schedule" }
   | { action: "change-payment-method"; paymentMethodId: string }
   | { action: "simulate"; scenario: "success" | "decline" | "requires_action" | "renewal_failed" };
 
@@ -20,6 +23,9 @@ export interface CoachBillingHandlerDependencies {
   subscribe(owner: CoachOwner): Promise<unknown>;
   reconcile(owner: CoachOwner): Promise<unknown>;
   cancel(owner: CoachOwner): Promise<unknown>;
+  prepareSchedule?(owner: CoachOwner): Promise<unknown>;
+  scheduleSubscription?(owner: CoachOwner, authorization: Extract<BillingAction, { action: "schedule-subscription" }>): Promise<unknown>;
+  cancelSchedule?(owner: CoachOwner): Promise<unknown>;
   changePaymentMethod(owner: CoachOwner, paymentMethodId: string): Promise<unknown>;
   simulate(owner: CoachOwner, scenario: Extract<BillingAction, { action: "simulate" }>["scenario"]): Promise<unknown>;
   allowedOrigins?: string[];
@@ -64,11 +70,20 @@ function parseAction(value: unknown): BillingAction | null {
     case "subscribe":
     case "reconcile":
     case "cancel":
+    case "prepare-schedule":
+    case "cancel-schedule":
       return hasOnlyKeys(body, ["action"]) ? { action: body.action } : null;
     case "change-payment-method":
       return hasOnlyKeys(body, ["action", "paymentMethodId"])
         && typeof body.paymentMethodId === "string" && /^[A-Za-z0-9_-]{3,200}$/.test(body.paymentMethodId)
         ? { action: body.action, paymentMethodId: body.paymentMethodId }
+        : null;
+    case "schedule-subscription":
+      return hasOnlyKeys(body, ["action", "paymentMethodId", "startDate", "priceId"])
+        && typeof body.paymentMethodId === "string" && /^[A-Za-z0-9_-]{3,200}$/.test(body.paymentMethodId)
+        && typeof body.startDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(body.startDate)
+        && typeof body.priceId === "string" && /^[A-Za-z0-9_-]{3,200}$/.test(body.priceId)
+        ? { action: body.action, paymentMethodId: body.paymentMethodId, startDate: body.startDate, priceId: body.priceId }
         : null;
     case "simulate":
       return hasOnlyKeys(body, ["action", "scenario"])
@@ -131,6 +146,9 @@ export function createCoachBillingHandler(deps: CoachBillingHandlerDependencies)
         case "subscribe": result = await deps.subscribe(owner); break;
         case "reconcile": result = await deps.reconcile(owner); break;
         case "cancel": result = await deps.cancel(owner); break;
+        case "prepare-schedule": result = await requireScheduleAction(deps.prepareSchedule)(owner); break;
+        case "schedule-subscription": result = await requireScheduleAction(deps.scheduleSubscription)(owner, action); break;
+        case "cancel-schedule": result = await requireScheduleAction(deps.cancelSchedule)(owner); break;
         case "change-payment-method": result = await deps.changePaymentMethod(owner, action.paymentMethodId); break;
         case "simulate": result = await deps.simulate(owner, action.scenario); break;
       }
@@ -142,6 +160,11 @@ export function createCoachBillingHandler(deps: CoachBillingHandlerDependencies)
       return fail(status, code, message, origin, origins);
     }
   };
+}
+
+function requireScheduleAction<T>(action: T | undefined): T {
+  if (!action) throw new BillingRequestError(403, "schedule_not_available", "La programación solo está disponible en ONVO Test local.");
+  return action;
 }
 
 export class BillingRequestError extends Error {

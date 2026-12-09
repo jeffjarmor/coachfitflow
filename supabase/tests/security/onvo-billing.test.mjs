@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
 const migration = await readFile(new URL('../../migrations/20261104021802_onvo_trainer_billing.sql', import.meta.url), 'utf8');
+const scheduleMigration = await readFile(new URL('../../migrations/20261209164915_schedule_onvo_test_subscription.sql', import.meta.url), 'utf8');
 const handler = await readFile(new URL('../../functions/_shared/coach-billing/handler.ts', import.meta.url), 'utf8');
 const runtime = await readFile(new URL('../../functions/_shared/coach-billing/runtime.ts', import.meta.url), 'utf8');
 const webhook = await readFile(new URL('../../functions/_shared/coach-billing/webhook.ts', import.meta.url), 'utf8');
@@ -80,6 +81,72 @@ test('paid renewal projection is monotonic and stale failures cannot revoke paid
   assert.match(migration, /next_plan_payment_date = greatest\(coalesce\(next_plan_payment_date, p_period_end::date\), p_period_end::date\)/);
   assert.match(migration, /paid_through = greatest\(coalesce\(paid_through, p_period_end::date\), p_period_end::date\)/);
   assert.doesNotMatch(migration, /drop trigger if exists protect_coach_authorization_fields/i);
+});
+
+test('schedule persistence requires complete ONVO test metadata and preserves existing paid access', async () => {
+  const { PGlite } = await import(process.env.PGLITE_MODULE || '@electric-sql/pglite');
+  const db = new PGlite();
+  try {
+    await db.exec(`
+      create role anon;
+      create role authenticated;
+      create role service_role bypassrls;
+      create schema auth;
+      create function auth.uid() returns uuid language sql stable as $$ select null::uuid $$;
+      create table public.coaches (
+        id uuid primary key, role text not null, account_type text not null,
+        coach_plan text, next_plan_payment_date date
+      );
+    `);
+    await db.exec(migration);
+    const owner = '00000000-0000-0000-0000-000000000001';
+    const other = '00000000-0000-0000-0000-000000000002';
+    await db.query(`
+      insert into public.coaches values
+        ($1, 'coach', 'independent', 'paid', '2099-12-30'),
+        ($2, 'coach', 'independent', 'standard', null)
+    `, [owner, other]);
+    await db.query(`
+      insert into public.coach_billing_accounts (coach_id, customer_id, mode) values
+        ($1, 'customer-one', 'onvo_test'), ($2, 'customer-two', 'simulator')
+    `, [owner, other]);
+    await db.exec(scheduleMigration);
+
+    await assert.rejects(db.query(`
+      update public.coach_billing_accounts set onvo_schedule_id = 'schedule-one' where coach_id = $1
+    `, [owner]), { code: '23514' });
+    const savePending = `
+      update public.coach_billing_accounts
+      set onvo_schedule_start_at = '2099-12-31T06:00:00Z', onvo_schedule_request_id = gen_random_uuid(),
+          onvo_schedule_payment_method_id = 'test-method'
+      where coach_id = $1
+    `;
+    await assert.rejects(db.query(savePending, [other]), { code: '23514' });
+    await db.query(savePending, [owner]);
+    await db.query(`update public.coach_billing_accounts set onvo_schedule_id = 'schedule-one' where coach_id = $1`, [owner]);
+
+    await db.query(`update public.coach_billing_accounts set mode = 'onvo_test' where coach_id = $1`, [other]);
+    await db.query(savePending, [other]);
+    await assert.rejects(db.query(`
+      update public.coach_billing_accounts set onvo_schedule_id = 'schedule-one' where coach_id = $1
+    `, [other]), { code: '23505' });
+
+    await db.exec('set role authenticated');
+    await assert.rejects(db.query(savePending, [owner]), { code: '42501' });
+    await db.exec('reset role');
+    await db.query(`
+      update public.coach_billing_accounts
+      set onvo_schedule_id = null, onvo_schedule_start_at = null,
+          onvo_schedule_request_id = null, onvo_schedule_payment_method_id = null
+      where coach_id = $1
+    `, [owner]);
+    const { rows: [profile] } = await db.query(`
+      select coach_plan, next_plan_payment_date::text as paid_through from public.coaches where id = $1
+    `, [owner]);
+    assert.deepEqual(profile, { coach_plan: 'paid', paid_through: '2099-12-30' });
+  } finally {
+    await db.close();
+  }
 });
 
 test('public request contract rejects raw card fields and callbacks cannot claim success', () => {

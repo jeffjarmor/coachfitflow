@@ -1,4 +1,5 @@
 import { Component, ElementRef, EventEmitter, Injector, Input, OnInit, Output, ViewChild, afterNextRender, computed, inject, signal } from '@angular/core';
+import { NgTemplateOutlet } from '@angular/common';
 import { RouterLink } from '@angular/router';
 import { AuthService } from '../../../core/auth/auth.service';
 import { ZUMMITH_CONTACT } from '../../../core/config/contact';
@@ -22,7 +23,8 @@ import { CoachDataService, CoachProfile } from '../../../core/data/coach-data.se
 import { hasActiveIndependentPro } from '../../../core/data/plan-access';
 import { MonthCalendarComponent } from '../../../shared/month-calendar.component';
 
-type BillingView = 'overview' | 'review' | 'payment' | 'bank' | 'confirming' | 'confirmed' | 'failed' | 'replace' | 'card_saved' | 'cancel' | 'cancelled' | 'withdrawal';
+type BillingView = 'overview' | 'review' | 'payment' | 'bank' | 'confirming' | 'confirmed' | 'failed' | 'replace' | 'card_saved' | 'cancel' | 'cancelled' | 'withdrawal'
+  | 'schedule' | 'cancel_schedule';
 type OnvoSdk = {
   pay: (options: {
     onError: (data: unknown) => void;
@@ -57,7 +59,7 @@ declare global {
 @Component({
   selector: 'app-coach-billing',
   standalone: true,
-  imports: [MonthCalendarComponent, RouterLink],
+  imports: [MonthCalendarComponent, NgTemplateOutlet, RouterLink],
   templateUrl: './coach-billing.component.html',
   styleUrl: './coach-billing.component.scss'
 })
@@ -66,6 +68,7 @@ export class CoachBillingComponent implements OnInit {
   @Output() readonly profileUpdated = new EventEmitter<CoachProfile>();
   @ViewChild('paymentHost') private paymentHost?: ElementRef<HTMLDivElement>;
   @ViewChild('withdrawalHeading') private withdrawalHeading?: ElementRef<HTMLHeadingElement>;
+  @ViewChild('scheduleHeading') private scheduleHeading?: ElementRef<HTMLHeadingElement>;
 
   private readonly auth = inject(AuthService);
   private readonly billing = inject(CoachBillingService);
@@ -83,6 +86,7 @@ export class CoachBillingComponent implements OnInit {
   readonly error = signal('');
   readonly notice = signal('');
   readonly cardError = signal('');
+  readonly scheduleNeedsRefresh = signal(false);
   readonly localScenario = signal<BillingSimulationScenario | null>(null);
   readonly withdrawalRequests = signal<CoachBillingWithdrawalRequest[]>([]);
   readonly withdrawalLoading = signal(true);
@@ -119,6 +123,7 @@ export class CoachBillingComponent implements OnInit {
     try {
       const snapshot = await this.billing.status();
       this.snapshot.set(snapshot);
+      this.scheduleNeedsRefresh.set(false);
       await this.refreshProfileForConfirmedServerState(snapshot);
     } catch {
       this.error.set('Revisa tu conexión e inténtalo de nuevo.');
@@ -187,7 +192,24 @@ export class CoachBillingComponent implements OnInit {
   get canReviewPlan(): boolean {
     const data = this.snapshot();
     return !!data?.configured && (data.mode !== 'onvo_live' || data.canSubscribe === true)
+      && !this.schedule && !this.scheduleNeedsRefresh()
       && ['standard', 'canceled'].includes(this.state()) && !this.hasCurrentProAccess();
+  }
+
+  get schedule(): CoachBillingSnapshot['schedule'] {
+    const data = this.snapshot();
+    return data?.mode === 'onvo_test' ? data.schedule : null;
+  }
+
+  get canScheduleSubscription(): boolean {
+    const data = this.snapshot();
+    return data?.mode === 'onvo_test' && data.configured && !!data.scheduledStartDate && !!data.plan.id
+      && this.state() === 'legacy' && !this.schedule && !this.scheduleNeedsRefresh();
+  }
+
+  get canCancelSchedule(): boolean {
+    const status = this.schedule?.status;
+    return !this.scheduleNeedsRefresh() && (status === 'not_started' || status === 'error');
   }
 
   get canResumeSubscription(): boolean {
@@ -220,6 +242,131 @@ export class CoachBillingComponent implements OnInit {
     this.error.set('');
     this.notice.set('');
     this.view.set('review');
+  }
+
+  async prepareSchedule(): Promise<void> {
+    if (this.busy() || !this.canScheduleSubscription) return;
+    this.busy.set(true);
+    this.error.set('');
+    this.notice.set('');
+    this.cardError.set('');
+    try {
+      const updated = await this.billing.prepareSchedule();
+      this.snapshot.set(updated);
+      if (this.schedule) return;
+      if (!this.canScheduleSubscription || !updated.scheduleCustomerId) {
+        this.error.set('La programación cambió. Revisá las opciones disponibles en Facturación.');
+        return;
+      }
+      this.view.set('schedule');
+      this.focusScheduleHeading();
+    } catch (error) {
+      await this.reloadAfterScheduleError(error);
+    } finally {
+      this.busy.set(false);
+    }
+  }
+
+  async confirmSchedule(event: SubmitEvent, form: HTMLFormElement): Promise<void> {
+    event.preventDefault();
+    const data = this.snapshot();
+    const startDate = data?.scheduledStartDate;
+    const priceId = data?.plan.id;
+    if (this.busy() || this.view() !== 'schedule' || !this.canScheduleSubscription
+      || !data || !data.scheduleCustomerId || !startDate || !priceId) return;
+    this.busy.set(true);
+    this.cardError.set('');
+    this.error.set('');
+    try {
+      let paymentMethodId: string;
+      try {
+        paymentMethodId = await this.billing.tokenizeTestCard(form, data, data.scheduleCustomerId, this.profile);
+      } catch {
+        this.cardError.set('ONVO no pudo guardar la tarjeta. Revisá los datos o probá con otra tarjeta de prueba.');
+        return;
+      } finally {
+        form.reset();
+      }
+
+      const updated = await this.billing.scheduleSubscription(paymentMethodId, startDate, priceId);
+      this.snapshot.set(updated);
+      this.view.set('overview');
+      if (this.schedule?.status === 'not_started') this.notice.set('Tu primer cobro quedó programado.');
+      await this.refreshProfileForConfirmedServerState(updated);
+    } catch (error) {
+      await this.reloadAfterScheduleError(error);
+    } finally {
+      this.busy.set(false);
+    }
+  }
+
+  async refreshSchedule(): Promise<void> {
+    if (this.busy()) return;
+    this.busy.set(true);
+    this.error.set('');
+    this.notice.set('');
+    try {
+      await this.reloadSchedule();
+    } catch {
+      this.error.set('No pudimos consultar la programación. Intentá de nuevo.');
+    } finally {
+      this.busy.set(false);
+    }
+  }
+
+  startScheduleCancellation(): void {
+    if (this.busy() || !this.canCancelSchedule) return;
+    this.error.set('');
+    this.notice.set('');
+    this.view.set('cancel_schedule');
+    this.focusScheduleHeading();
+  }
+
+  async confirmScheduleCancellation(): Promise<void> {
+    if (this.busy() || this.view() !== 'cancel_schedule' || !this.canCancelSchedule) return;
+    this.busy.set(true);
+    this.error.set('');
+    try {
+      const updated = await this.billing.cancelSchedule();
+      this.snapshot.set(updated);
+      this.view.set('overview');
+      if (!this.schedule && !updated.subscription) this.notice.set('Cancelamos el cobro programado.');
+      await this.refreshProfileForConfirmedServerState(updated);
+    } catch (error) {
+      await this.reloadAfterScheduleError(error);
+    } finally {
+      this.busy.set(false);
+    }
+  }
+
+  private async reloadSchedule(): Promise<void> {
+    const updated = await this.billing.status();
+    this.snapshot.set(updated);
+    this.scheduleNeedsRefresh.set(false);
+    await this.refreshProfileForConfirmedServerState(updated);
+  }
+
+  private async reloadAfterScheduleError(error: unknown): Promise<void> {
+    this.view.set('overview');
+    this.scheduleNeedsRefresh.set(true);
+    try {
+      await this.reloadSchedule();
+    } catch {
+      this.error.set('No pudimos confirmar la programación. Consultá su estado antes de intentar otro cobro.');
+      return;
+    }
+    const code = (error as { code?: string } | null)?.code;
+    if (code === 'schedule_details_changed' || code === 'schedule_not_eligible') {
+      this.error.set('La fecha, el precio o tu acceso cambiaron. Revisá las opciones actualizadas en Facturación.');
+    } else if (code === 'payment_method_not_owned') {
+      this.error.set('ONVO no pudo verificar la tarjeta para tu cuenta. Podés intentar con otra tarjeta de prueba.');
+    } else {
+      this.error.set('No pudimos confirmar el cambio. Revisá el estado actualizado en Facturación.');
+    }
+  }
+
+  private focusScheduleHeading(): void {
+    afterNextRender(() => this.scheduleHeading?.nativeElement.focus(), { injector: this.injector });
   }
 
   async continueToPayment(): Promise<void> {
@@ -373,7 +520,7 @@ export class CoachBillingComponent implements OnInit {
     try {
       const paymentMethodId = snapshot.mode === 'simulator'
         ? 'sim-pm-replacement'
-        : await this.billing.tokenizeReplacementCard(form, snapshot, { name: this.profile.name, email: this.profile.email });
+        : await this.billing.tokenizeTestCard(form, snapshot, snapshot.subscription?.customerId, this.profile);
       const updated = await this.billing.changePaymentMethod(paymentMethodId);
       this.snapshot.set(updated);
       this.view.set('card_saved');
@@ -486,7 +633,10 @@ export class CoachBillingComponent implements OnInit {
         ? 'El simulador local de facturación todavía no está configurado.'
         : 'El plan Pro no está disponible en este momento. Inténtalo más tarde o contacta a soporte.';
       case 'standard': return 'Tu cuenta está en el plan Estándar.';
-      case 'legacy': return `Tu acceso a Pro está pagado hasta ${this.formatDate(this.profile.nextPlanPaymentDate)}. El cobro automático aún está desactivado.`;
+      case 'legacy': {
+        const access = `Tu acceso a Pro está pagado hasta ${this.formatDate(this.profile.nextPlanPaymentDate)}.`;
+        return this.schedule || this.canScheduleSubscription ? access : `${access} El cobro automático aún está desactivado.`;
+      }
       case 'active': return 'Tus funciones Pro están activas durante este período.';
       case 'canceling': return `Tu suscripción dejará de renovarse. Mantendrás el acceso a Pro hasta ${this.formatDate(this.currentPeriodEnd)}.`;
       case 'canceled': return this.paidThrough && this.isFutureDate(this.paidThrough)

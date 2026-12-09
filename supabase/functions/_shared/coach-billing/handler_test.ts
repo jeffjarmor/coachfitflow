@@ -101,6 +101,27 @@ Deno.test("payment method mutation requires only a provider method id and routes
   assertEquals(calls.length, 1);
 });
 
+Deno.test("schedule authorization requires the displayed date and price with an ONVO method token", async () => {
+  const { handler, calls } = makeHandler({
+    scheduleSubscription: (owner: typeof coach, authorization: unknown) => {
+      calls.push([owner.id, authorization]);
+      return Promise.resolve({ configured: true });
+    },
+  });
+  const request = (body: Record<string, unknown>) => handler(new Request("http://local/functions/v1/coach-billing", {
+    method: "POST",
+    headers: { authorization: "Bearer valid", "content-type": "application/json" },
+    body: JSON.stringify(body),
+  }));
+  const authorization = { action: "schedule-subscription", paymentMethodId: "pm_test", startDate: "2026-12-31", priceId: "price_test" };
+  assertEquals((await request({ ...authorization, startDate: null })).status, 400);
+  assertEquals((await request({ ...authorization, priceId: null })).status, 400);
+  assertEquals((await request({ ...authorization, customerId: "another-customer" })).status, 400);
+  assertEquals((await request({ ...authorization, card: { number: "4242424242424242" } })).status, 400);
+  assertEquals((await request(authorization)).status, 200);
+  assertEquals(calls, [["coach-1", authorization]]);
+});
+
 Deno.test("local simulator outcomes remain explicit actions, not browser callback claims", async () => {
   const { handler, calls } = makeHandler();
   const response = await handler(new Request("http://local/functions/v1/coach-billing", {

@@ -1,15 +1,18 @@
-import { BillingRequestError, type CoachBillingHandlerDependencies, type CoachOwner } from "./handler.ts";
+import { BillingRequestError, type BillingAction, type CoachBillingHandlerDependencies, type CoachOwner } from "./handler.ts";
 import type { OnvoSignedBillingEvent } from "./webhook.ts";
 
 type Json = Record<string, unknown>;
 type BillingMode = "simulator" | "onvo_test" | "onvo_live";
 type OpenInvoicePayment = "retryable" | "pending_verification" | "pending_settlement";
 type TerminalTestPayment = "replaceable" | "paid_access" | "pending_verification" | "pending_settlement";
+type ScheduleAuthorization = Extract<BillingAction, { action: "schedule-subscription" }>;
+type ScheduleState = { status: "not_started" | "activating" | "pending" | "error"; startDate: string };
 type SnapshotPayment = {
   nextAction?: Json | null;
   checkoutReady?: boolean;
   paymentPendingVerification?: boolean;
   paymentPendingSettlement?: boolean;
+  schedule?: ScheduleState;
 };
 type Account = {
   coach_id: string;
@@ -17,6 +20,10 @@ type Account = {
   customer_id: string | null;
   subscription_id: string | null;
   subscription_create_pending: boolean;
+  onvo_schedule_id?: string | null;
+  onvo_schedule_start_at?: string | null;
+  onvo_schedule_request_id?: string | null;
+  onvo_schedule_payment_method_id?: string | null;
   subscription_status: string | null;
   withdrawal_closed_subscription_id?: string | null;
   onvo_subscription_updated_at?: string | null;
@@ -37,7 +44,21 @@ type Account = {
   plan_currency: string | null;
   plan_interval: "day" | "week" | "month" | "year" | null;
   plan_interval_count: number | null;
+  updated_at?: string;
 };
+
+const clearedSchedule = {
+  onvo_schedule_id: null,
+  onvo_schedule_start_at: null,
+  onvo_schedule_request_id: null,
+  onvo_schedule_payment_method_id: null,
+};
+
+class OnvoRequestError extends BillingRequestError {
+  constructor(readonly providerStatus: number) {
+    super(502, "onvo_request_failed", "ONVO could not complete the billing request.");
+  }
+}
 
 function wasClosedForWithdrawal(account: Account) {
   return Boolean(account.subscription_id && account.subscription_id === account.withdrawal_closed_subscription_id);
@@ -125,6 +146,17 @@ function datePart(value: string | null): string | null {
 
 export function hasActiveLegacyPaidAccess(coachPlan: string | null | undefined, paidThrough: string | null | undefined, today = new Date().toISOString().slice(0, 10)) {
   return coachPlan === "paid" && typeof paidThrough === "string" && paidThrough.slice(0, 10) >= today;
+}
+
+export function firstAutomaticChargeAt(owner: CoachOwner, now = new Date()): string | null {
+  const paidThrough = owner.nextPlanPaymentDate;
+  if (owner.coachPlan !== "paid" || !paidThrough || !/^\d{4}-\d{2}-\d{2}$/.test(paidThrough)) return null;
+  // Costa Rica uses UTC−06:00 year-round. The paid-through day is inclusive.
+  const lastPaidMidnight = new Date(`${paidThrough}T00:00:00-06:00`);
+  const midnightUtc = normalizeTimestamp(`${paidThrough}T00:00:00Z`);
+  if (!midnightUtc || datePart(midnightUtc) !== paidThrough) return null;
+  lastPaidMidnight.setUTCDate(lastPaidMidnight.getUTCDate() + 1);
+  return lastPaidMidnight > now ? lastPaidMidnight.toISOString() : null;
 }
 
 export function invoiceMatchesSubscription(invoice: Json, account: Account) {
@@ -247,6 +279,8 @@ export function createRuntimeDependencies(
     secretKey.startsWith(`onvo_${providerMode}_secret_key_`) &&
     publishableKey.startsWith(`onvo_${providerMode}_publishable_key_`) &&
     /^[A-Za-z0-9_-]{1,200}$/.test(priceId);
+  const scheduleAllowed = mode === "onvo_test" && onvoKeysConfigured && !nonLiveOnProduction &&
+    !env.DENO_DEPLOYMENT_ID && /^http:\/\/(localhost|127\.0\.0\.1|\[::1\]|kong|supabase_kong|host\.docker\.internal)(:\d+)?$/.test(supabaseUrl);
   const signingSecret = env.ONVO_SUBSCRIPTION_WEBHOOK_SIGNING_SECRET?.trim();
   const signedAccountId = providerId(env.ONVO_SUBSCRIPTION_WEBHOOK_ACCOUNT_ID?.trim());
   const signedWebhook = signingSecret && signedAccountId && supabaseUrl && serviceKey && onvoKeysConfigured
@@ -286,7 +320,7 @@ export function createRuntimeDependencies(
     }
   }
 
-  async function onvo(path: string, method = "GET", body?: unknown, signal?: AbortSignal): Promise<unknown> {
+  async function onvo(path: string, method = "GET", body?: unknown, signal?: AbortSignal, idempotencyKey?: string): Promise<unknown> {
     requireBillingReady();
     if (!onvoKeysConfigured) {
       throw new BillingRequestError(503, "billing_not_configured", "ONVO needs matching secret and publishable keys, and a recurring price ID.");
@@ -294,12 +328,12 @@ export function createRuntimeDependencies(
     const response = await fetcher(`https://api.onvopay.com/v1${path}`, {
       method,
       redirect: "error",
-      headers: { authorization: `Bearer ${secretKey}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${secretKey}`, "content-type": "application/json", ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       ...(signal ? { signal } : {}),
     });
     const result = await response.json().catch(() => null);
-    if (!response.ok) throw new BillingRequestError(502, "onvo_request_failed", "ONVO could not complete the billing request.");
+    if (!response.ok) throw new OnvoRequestError(response.status);
     return result;
   }
 
@@ -378,11 +412,17 @@ export function createRuntimeDependencies(
       interval: account?.plan_interval ?? null,
       intervalCount: account?.plan_interval_count ?? null,
     };
+    const schedule = payment?.schedule;
+    const eligibleStartAt = scheduleAllowed && !account?.subscription_id && !account?.subscription_create_pending &&
+      !hasActiveLegacyPaidAccess("paid", account?.paid_through) && isMonthlySchedulePlan(actualPlan)
+      ? firstAutomaticChargeAt(owner) : null;
+    const scheduledStartDate = schedule?.startDate ?? datePart(eligibleStartAt);
     return {
       mode,
       configured: true,
       publicKey: mode === "simulator" ? null : publishableKey,
       ...(isLive ? { canSubscribe: checkoutAllowed } : {}),
+      ...(scheduledStartDate ? { scheduledStartDate, schedule: schedule ?? null, scheduleCustomerId: account?.customer_id ?? null } : {}),
       ...(payment?.paymentPendingVerification ? { paymentPendingVerification: true } : {}),
       ...(payment?.paymentPendingSettlement ? { paymentPendingSettlement: true } : {}),
       nextAction: payment?.nextAction ?? null,
@@ -425,6 +465,212 @@ export function createRuntimeDependencies(
             mode,
           } : null,
     };
+  }
+
+  function isMonthlySchedulePlan(plan: { id: string | null; amount: number | null; currency: string | null; interval: string | null; intervalCount: number | null }) {
+    return !!plan.id && !!plan.amount && !!plan.currency && plan.interval === "month" && plan.intervalCount === 1;
+  }
+
+  function requireLocalSchedule() {
+    if (!scheduleAllowed) throw new BillingRequestError(403, "schedule_not_available", "La programación solo está disponible en ONVO Test local.");
+  }
+
+  function requireFirstScheduleDate(owner: CoachOwner, account: Account | null) {
+    const startAt = firstAutomaticChargeAt(owner);
+    if (!startAt || account?.subscription_id || account?.subscription_create_pending || hasActiveLegacyPaidAccess("paid", account?.paid_through)) {
+      throw new BillingRequestError(409, "schedule_not_eligible", "La programación está disponible para cuentas con Pro manual vigente y sin suscripción automática.");
+    }
+    return startAt;
+  }
+
+  function validatedSchedule(remote: Json | null, account: Account) {
+    const phase = Array.isArray(remote?.phases) ? objectValue(remote.phases[0]) : null;
+    if (!remote || !providerId(remote.id) || (account.onvo_schedule_id && remote.id !== account.onvo_schedule_id) ||
+      remote.mode !== "test" || remote.customerId !== account.customer_id ||
+      remote.defaultPaymentMethodId !== account.onvo_schedule_payment_method_id ||
+      normalizeTimestamp(remote.startDate) !== normalizeTimestamp(account.onvo_schedule_start_at) ||
+      objectValue(remote.metadata)?.zummithScheduleRequest !== account.onvo_schedule_request_id ||
+      !phase || !subscriptionUsesPrice(phase, account.plan_price_id)) {
+      throw new BillingRequestError(409, "onvo_schedule_mismatch", "ONVO devolvió una programación que no coincide con esta cuenta.");
+    }
+    return remote;
+  }
+
+  async function findOnvoSchedule(account: Account) {
+    if (account.onvo_schedule_id) {
+      return validatedSchedule(objectValue(await onvo(`/subscription-schedules/${encodeURIComponent(account.onvo_schedule_id)}`)), account);
+    }
+    const query = new URLSearchParams({ customerId: account.customer_id!, limit: "100" });
+    let cursor: string | null = null;
+    const seenCursors = new Set<string>();
+    do {
+      if (cursor) query.set("startingAfter", cursor);
+      const page = objectValue(await onvo(`/subscription-schedules?${query}`));
+      if (!Array.isArray(page?.data)) throw new BillingRequestError(502, "onvo_invalid_response", "ONVO no devolvió la lista de programaciones.");
+      const match = page.data.map(objectValue).find((item) => objectValue(item?.metadata)?.zummithScheduleRequest === account.onvo_schedule_request_id);
+      if (match) return validatedSchedule(match, account);
+      const nextCursor = safeString(objectValue(page.meta)?.cursorNext);
+      if (nextCursor && seenCursors.has(nextCursor)) throw new BillingRequestError(502, "onvo_invalid_response", "ONVO repitió la página de programaciones.");
+      if (nextCursor) seenCursors.add(nextCursor);
+      cursor = nextCursor;
+    } while (cursor);
+    return null;
+  }
+
+  async function postOnvoSchedule(account: Account) {
+    return validatedSchedule(objectValue(await onvo("/subscription-schedules", "POST", {
+      customerId: account.customer_id,
+      defaultPaymentMethodId: account.onvo_schedule_payment_method_id,
+      defaultCollectionMethod: "charge_automatically",
+      endBehavior: "release",
+      metadata: { coachId: account.coach_id, purpose: "trainer-pro", zummithScheduleRequest: account.onvo_schedule_request_id },
+      phases: [{ startDate: normalizeTimestamp(account.onvo_schedule_start_at), items: [{ priceId: account.plan_price_id, quantity: 1 }] }],
+    }, undefined, account.onvo_schedule_request_id!)), account);
+  }
+
+  async function reconcileSchedule(owner: CoachOwner, account: Account | null, knownSchedule?: Json): Promise<{ account: Account | null; schedule?: ScheduleState }> {
+    if (!scheduleAllowed || !account?.onvo_schedule_request_id) return { account };
+    const startDate = datePart(account.onvo_schedule_start_at ?? null)!;
+    let remote = knownSchedule ?? await findOnvoSchedule(account);
+    // Recover a lost POST with the original body/key only within ONVO's guaranteed idempotency window.
+    const pendingAge = Date.now() - Date.parse(account.updated_at ?? "");
+    if (!remote && pendingAge >= 0 && pendingAge < 23 * 60 * 60 * 1000 &&
+      normalizeTimestamp(account.onvo_schedule_start_at) === firstAutomaticChargeAt(owner)) {
+      try {
+        remote = await postOnvoSchedule(account);
+      } catch (error) {
+        if (error instanceof OnvoRequestError && [400, 422].includes(error.providerStatus)) {
+          return { account: await saveAccount(owner.id, clearedSchedule, account) };
+        }
+        if (error instanceof BillingRequestError && !(error instanceof OnvoRequestError)) throw error;
+      }
+    }
+    if (!remote) return { account, schedule: { status: "pending", startDate } };
+    if (!account.onvo_schedule_id) {
+      account = await saveAccount(owner.id, {
+        customer_id: account.customer_id,
+        onvo_schedule_id: String(remote.id),
+        onvo_schedule_request_id: account.onvo_schedule_request_id,
+        onvo_schedule_start_at: account.onvo_schedule_start_at,
+        onvo_schedule_payment_method_id: account.onvo_schedule_payment_method_id,
+      }, account);
+    }
+    if ((remote.status === "canceled" && remote.subscriptionId == null) ||
+      ((remote.status === "released" || remote.status === "completed") && account.subscription_id)) {
+      return { account: await saveAccount(owner.id, clearedSchedule, account) };
+    }
+    if (remote.status === "not_started" || remote.status === "activating" || remote.status === "error") {
+      return { account, schedule: { status: remote.status, startDate } };
+    }
+    const subscriptionId = providerId(remote.subscriptionId);
+    if ((remote.status !== "active" && remote.status !== "canceled") || !subscriptionId) {
+      return { account, schedule: { status: "pending", startDate } };
+    }
+    const subscription = objectValue(await onvo(`/subscriptions/${encodeURIComponent(subscriptionId)}`));
+    if (!subscription || subscription.id !== subscriptionId || subscription.mode !== "test" || subscription.customerId !== account.customer_id ||
+      !subscriptionUsesPrice(subscription, account.plan_price_id) || (account.subscription_id && account.subscription_id !== subscriptionId)) {
+      throw new BillingRequestError(409, "onvo_subscription_mismatch", "ONVO devolvió una suscripción que no coincide con la programación.");
+    }
+    if (!account.subscription_id) {
+      account = await saveAccount(owner.id, {
+        subscription_id: subscriptionId,
+        subscription_status: String(subscription.status ?? "incomplete"),
+        payment_method_id: safeString(subscription.paymentMethodId),
+        current_period_start: normalizeTimestamp(subscription.currentPeriodStart),
+        current_period_end: normalizeTimestamp(subscription.currentPeriodEnd),
+        onvo_subscription_updated_at: normalizeTimestamp(subscription.updatedAt),
+      }, account);
+    }
+    // Persist the subscription before release, since released schedules omit its ID.
+    if (remote.status === "active") {
+      const released = validatedSchedule(objectValue(await onvo(`/subscription-schedules/${encodeURIComponent(String(remote.id))}/release`, "POST")), account);
+      if (released.status !== "released") throw new BillingRequestError(503, "schedule_pending", "ONVO aún está procesando la programación. Volvé a verificarla.");
+    }
+    return { account: await saveAccount(owner.id, clearedSchedule, account) };
+  }
+
+  async function prepareSchedule(owner: CoachOwner) {
+    requireLocalSchedule();
+    return await withCoachLock(owner, async () => {
+      let account = await getOwnerAccount(owner);
+      if (account?.onvo_schedule_request_id) return await snapshot(owner);
+      requireFirstScheduleDate(owner, account);
+      const plan = await ensurePrice();
+      if (!isMonthlySchedulePlan(plan)) throw new BillingRequestError(503, "onvo_price_mismatch", "ONVO Test necesita un precio mensual de Pro.");
+      if (!account?.customer_id) {
+        const customer = objectValue(await onvo("/customers", "POST", { email: owner.email, name: owner.name }));
+        const customerId = providerId(customer?.id);
+        if (!customerId || customer?.mode !== "test") throw new BillingRequestError(502, "onvo_invalid_response", "ONVO no confirmó el cliente de prueba.");
+        account = await saveAccount(owner.id, { customer_id: customerId }, account);
+      }
+      return toSnapshot(owner, account, await invoiceRows(owner.id), plan);
+    });
+  }
+
+  async function scheduleSubscription(owner: CoachOwner, authorization: ScheduleAuthorization) {
+    requireLocalSchedule();
+    return await withCoachLock(owner, async () => {
+      let account = await getOwnerAccount(owner);
+      if (account?.onvo_schedule_request_id) return await snapshot(owner);
+      const startAt = requireFirstScheduleDate(owner, account);
+      const plan = await ensurePrice();
+      if (!account?.customer_id || !isMonthlySchedulePlan(plan) || authorization.startDate !== datePart(startAt) || authorization.priceId !== plan.id) {
+        throw new BillingRequestError(409, "schedule_details_changed", "La fecha o el plan cambió. Volvé a revisar el primer cobro antes de autorizarlo.");
+      }
+      const method = objectValue(await onvo(`/payment-methods/${encodeURIComponent(authorization.paymentMethodId)}`));
+      if (!method || method.id !== authorization.paymentMethodId || method.customerId !== account.customer_id ||
+        method.mode !== "test" || method.type !== "card" || method.status !== "active") {
+        throw new BillingRequestError(403, "payment_method_not_owned", "La tarjeta no está activa para esta cuenta de prueba.");
+      }
+      account = await saveAccount(owner.id, {
+        customer_id: account.customer_id,
+        onvo_schedule_request_id: crypto.randomUUID(),
+        onvo_schedule_start_at: startAt,
+        onvo_schedule_payment_method_id: authorization.paymentMethodId,
+        plan_price_id: plan.id,
+        plan_name: plan.name,
+        plan_amount: plan.amount,
+        plan_currency: plan.currency,
+        plan_interval: plan.interval,
+        plan_interval_count: plan.intervalCount,
+      }, account);
+      let remote: Json;
+      try {
+        remote = await postOnvoSchedule(account);
+      } catch (error) {
+        if (error instanceof OnvoRequestError && [400, 422].includes(error.providerStatus)) {
+          await saveAccount(owner.id, clearedSchedule, account);
+          throw error;
+        }
+        if (error instanceof BillingRequestError && !(error instanceof OnvoRequestError)) throw error;
+        return toSnapshot(owner, account, await invoiceRows(owner.id), plan, { schedule: { status: "pending", startDate: authorization.startDate } });
+      }
+      const scheduled = await reconcileSchedule(owner, account, remote);
+      return toSnapshot(owner, scheduled.account, await invoiceRows(owner.id), plan, scheduled);
+    });
+  }
+
+  async function cancelSchedule(owner: CoachOwner) {
+    requireLocalSchedule();
+    return await withCoachLock(owner, async () => {
+      const account = await getOwnerAccount(owner);
+      if (!account?.onvo_schedule_request_id) return await snapshot(owner);
+      const remote = await findOnvoSchedule(account);
+      if (remote?.status !== "not_started" && remote?.status !== "error" && remote?.status !== "canceled") {
+        throw new BillingRequestError(409, "schedule_pending", "Verificá el estado en ONVO antes de cancelar la programación.");
+      }
+      if (remote.status === "error" && remote.subscriptionId != null) {
+        throw new BillingRequestError(409, "schedule_pending", "La programación falló después de crear una suscripción. Verificá su estado con soporte.");
+      }
+      if (remote.status === "not_started") {
+        const canceled = validatedSchedule(objectValue(await onvo(`/subscription-schedules/${encodeURIComponent(String(remote.id))}/cancel`, "POST")), account);
+        if (canceled.status !== "canceled" || canceled.subscriptionId != null) {
+          throw new BillingRequestError(409, "schedule_pending", "ONVO ya inició el cargo. Verificá el estado de la suscripción.");
+        }
+      } else if (remote.subscriptionId != null) return await snapshot(owner);
+      await saveAccount(owner.id, clearedSchedule, account);
+      return await snapshot(owner);
+    });
   }
 
   async function invoiceRows(coachId: string): Promise<Array<Record<string, unknown>>> {
@@ -691,10 +937,13 @@ export function createRuntimeDependencies(
     }
     const testPlan = isLive ? null : await configuredPlan();
     if (!isLive && !testPlan) return configurationMissing();
-    const account = await getOwnerAccount(owner);
+    let account = await getOwnerAccount(owner);
     if (isLive && !account?.subscription_id && !canSubscribe(owner)) return liveDisabledSnapshot();
     // Existing subscribers remain able to check status and cancel if a catalog price is retired.
     const plan = isLive && !account?.subscription_id ? await configuredPlan() : testPlan;
+    const scheduled = await reconcileSchedule(owner, account);
+    account = scheduled.account;
+    if (scheduled.schedule) return toSnapshot(owner, account, await invoiceRows(owner.id), plan, scheduled);
     const reconciled = await reconcileOnvo(owner, account);
     const invoices = await invoiceRows(owner.id);
     return toSnapshot(owner, reconciled.account, invoices, plan, reconciled);
@@ -706,10 +955,12 @@ export function createRuntimeDependencies(
     const claimId = await claim(owner.id);
     try {
       let account = await getOwnerAccount(owner);
+      if (scheduleAllowed && account?.onvo_schedule_request_id) return await snapshot(owner);
       const reusableSubscription = Boolean(account?.subscription_id)
         && account?.subscription_status !== "canceled"
         && account?.subscription_status !== "incomplete_expired";
-      const paidAccessRemains = hasActiveLegacyPaidAccess(owner.coachPlan, owner.nextPlanPaymentDate)
+      const paidAccessRemains = (scheduleAllowed && firstAutomaticChargeAt(owner) !== null)
+        || hasActiveLegacyPaidAccess(owner.coachPlan, owner.nextPlanPaymentDate)
         || hasActiveLegacyPaidAccess("paid", account?.paid_through);
       if (paidAccessRemains && !reusableSubscription) {
         throw new BillingRequestError(409, "legacy_pro_active", "Your current Pro access is already paid through its displayed date. A new subscription can start after that access expires.");
@@ -1100,6 +1351,34 @@ export function createRuntimeDependencies(
     const recorded = await rows<{ event_key: string }>("coach_billing_events", `event_key=eq.${encodeURIComponent(eventKey)}&select=event_key&limit=1`, signal);
     if (recorded.length) return { received: true, duplicate: true };
 
+    if (event.type === "subscription_schedule.activated") {
+      if (!scheduleAllowed) return { received: true, ignored: true };
+      const scheduleId = providerId(event.data.id);
+      const customerId = providerId(event.data.customerId);
+      const subscriptionId = providerId(event.data.subscriptionId);
+      if (!scheduleId || !customerId || !subscriptionId) throw new BillingRequestError(400, "invalid_webhook", "Signed webhook is missing a schedule identity.");
+      const matched = await findSignedAccount("customer_id", customerId, signal);
+      if (!matched?.onvo_schedule_request_id || (matched.onvo_schedule_id && matched.onvo_schedule_id !== scheduleId)) {
+        return { received: true, ignored: true };
+      }
+      const owner = { id: matched.coach_id, email: null, name: null };
+      return await withCoachLock(owner, async () => {
+        const current = await getOwnerAccount(owner);
+        if (!current?.onvo_schedule_request_id) return { received: true, ignored: true };
+        const remote = await findOnvoSchedule(current);
+        if (remote?.id !== scheduleId || (remote.subscriptionId !== subscriptionId && current.subscription_id !== subscriptionId)) {
+          throw new BillingRequestError(503, "schedule_pending", "ONVO has not confirmed the activated schedule.");
+        }
+        const scheduled = await reconcileSchedule(owner, current, remote);
+        if (scheduled.account?.subscription_id !== subscriptionId || scheduled.schedule) {
+          throw new BillingRequestError(503, "schedule_pending", "ONVO has not confirmed the activated schedule.");
+        }
+        // Reconcile a payment that may already have settled by the time activation arrives.
+        await reconcileOnvo(owner, scheduled.account);
+        return { received: true, reconciled: true };
+      });
+    }
+
     const initialPayment = event.type === "payment_intent.succeeded";
     const failedRenewal = event.type === "subscription_renewal.failed";
     const paymentIntentId = providerId(initialPayment ? event.data.id : event.data.paymentIntentId);
@@ -1113,6 +1392,7 @@ export function createRuntimeDependencies(
 
     let account: Account | undefined;
     let initialIntent: Json | null = null;
+    let renewalInvoice: Json | null = null;
     if (initialPayment) {
       initialIntent = await getSignedProviderObject(`/payment-intents/${encodeURIComponent(paymentIntentId!)}`, signal);
       if (initialIntent.id !== paymentIntentId || !signedProviderMatches(initialIntent, event)) {
@@ -1126,9 +1406,20 @@ export function createRuntimeDependencies(
       account = await findSignedAccount("customer_id", customerId, signal);
     } else {
       account = await findSignedAccount("subscription_id", eventSubscriptionId!, signal);
+      if (!account && scheduleAllowed) {
+        renewalInvoice = await getSignedProviderObject(`/invoices/${encodeURIComponent(eventInvoiceId!)}`, signal);
+        if (renewalInvoice.id !== eventInvoiceId || renewalInvoice.subscriptionId !== eventSubscriptionId || !signedProviderMatches(renewalInvoice, event)) {
+          throw new BillingRequestError(409, "onvo_invoice_mismatch", "ONVO invoice does not match the signed event.");
+        }
+        const customerId = providerId(renewalInvoice.customerId);
+        const pending = customerId ? await findSignedAccount("customer_id", customerId, signal) : null;
+        if (pending?.onvo_schedule_request_id) {
+          throw new BillingRequestError(503, "subscription_not_available", "ONVO schedule activation is being reconciled; retry webhook delivery.");
+        }
+      }
     }
     if (!account) return { received: true, ignored: true };
-    if (account.subscription_create_pending) {
+    if (account.subscription_create_pending || (scheduleAllowed && account.onvo_schedule_request_id && !account.subscription_id)) {
       throw new BillingRequestError(503, "subscription_not_available", "ONVO subscription is being saved; retry webhook delivery.");
     }
     if (!account.subscription_id || !account.customer_id || wasClosedForWithdrawal(account)) return { received: true, ignored: true };
@@ -1155,7 +1446,7 @@ export function createRuntimeDependencies(
         return { received: true, ignored: true };
       }
     } else {
-      invoice = await getSignedProviderObject(`/invoices/${encodeURIComponent(eventInvoiceId!)}`, signal);
+      invoice = renewalInvoice ?? await getSignedProviderObject(`/invoices/${encodeURIComponent(eventInvoiceId!)}`, signal);
     }
     if (!invoice) throw new BillingRequestError(503, "renewal_not_available", "ONVO invoice is not available yet; retry webhook delivery.");
     if (!invoiceMatchesSubscription(invoice, account) || !signedProviderMatches(invoice, event) ||
@@ -1268,6 +1559,9 @@ export function createRuntimeDependencies(
       ? Promise.resolve(liveDisabledSnapshot())
       : withCoachLock(owner, () => snapshot(owner)),
     subscribe,
+    prepareSchedule,
+    scheduleSubscription,
+    cancelSchedule,
     reconcile,
     cancel,
     changePaymentMethod,

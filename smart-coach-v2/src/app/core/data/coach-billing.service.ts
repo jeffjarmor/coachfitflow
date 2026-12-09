@@ -26,6 +26,9 @@ interface OnvoPaymentMethodResponse {
   mode?: string;
 }
 
+type BillingAction = 'status' | 'subscribe' | 'reconcile' | 'cancel' | 'change-payment-method' | 'simulate'
+  | 'prepare-schedule' | 'schedule-subscription' | 'cancel-schedule';
+
 @Injectable({ providedIn: 'root' })
 export class CoachBillingService {
   private readonly supabase = inject(SupabaseService).client;
@@ -51,6 +54,21 @@ export class CoachBillingService {
     return this.request('cancel');
   }
 
+  async prepareSchedule(): Promise<CoachBillingSnapshot> {
+    this.assertLocalSupabase();
+    return this.request('prepare-schedule');
+  }
+
+  async scheduleSubscription(paymentMethodId: string, startDate: string, priceId: string): Promise<CoachBillingSnapshot> {
+    this.assertLocalSupabase();
+    return this.request('schedule-subscription', { paymentMethodId, startDate, priceId });
+  }
+
+  async cancelSchedule(): Promise<CoachBillingSnapshot> {
+    this.assertLocalSupabase();
+    return this.request('cancel-schedule');
+  }
+
   async simulate(scenario: BillingSimulationScenario): Promise<CoachBillingSnapshot> {
     this.assertLocalSupabase();
     return this.request('simulate', { scenario });
@@ -62,15 +80,14 @@ export class CoachBillingService {
     return this.request('change-payment-method', { paymentMethodId });
   }
 
-  async tokenizeReplacementCard(form: HTMLFormElement, snapshot: CoachBillingSnapshot, cardholder: BillingCardholder): Promise<string> {
+  async tokenizeTestCard(form: HTMLFormElement, snapshot: CoachBillingSnapshot, customerId: string | null | undefined, cardholder: BillingCardholder): Promise<string> {
     this.assertLocalSupabase();
     if (snapshot.mode !== 'onvo_test' || !snapshot.configured) {
-      throw new Error('Card replacement is available after ONVO test billing is configured.');
+      throw new Error('Card registration is available after ONVO test billing is configured.');
     }
     const publicKey = snapshot.publicKey;
-    const customerId = snapshot.subscription?.customerId;
     if (!matchesOnvoPublishableKey('onvo_test', publicKey) || !customerId) {
-      throw new Error('ONVO test billing is not ready to save a replacement card.');
+      throw new Error('ONVO test billing is not ready to save a card.');
     }
 
     const values = new FormData(form);
@@ -116,12 +133,12 @@ export class CoachBillingService {
       throw new Error('ONVO returned an incomplete card response. Try again.');
     }
     if (!method.id || method.customerId !== customerId || method.status !== 'active' || !['test', 'onvo_test'].includes(method.mode || '')) {
-      throw new Error('ONVO could not verify this card for the current subscription. Try another card.');
+      throw new Error('ONVO could not verify this card for the current customer. Try another card.');
     }
     return method.id;
   }
 
-  private async request(action: 'status' | 'subscribe' | 'reconcile' | 'cancel' | 'change-payment-method' | 'simulate', fields: Record<string, string> = {}): Promise<CoachBillingSnapshot> {
+  private async request(action: BillingAction, fields: Record<string, string> = {}): Promise<CoachBillingSnapshot> {
     if (!this.available) throw new Error('La facturación de Pro aún no está habilitada.');
     const { data, error } = await this.supabase.functions.invoke<CoachBillingSnapshot | BillingActionError>('coach-billing', {
       body: { action, ...fields }
