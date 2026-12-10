@@ -201,7 +201,7 @@
       <div class="flow-heading">
         <button class="back-action" type="button" (click)="backToOverview()" [disabled]="busy()">Volver a Facturación</button>
         <h3 #scheduleHeading tabindex="-1">Programá tu suscripción a Pro</h3>
-        <p>Ingresá una tarjeta de prueba de ONVO. Hoy no se hará ningún cobro.</p>
+        <p>{{ isLiveBilling ? 'Ingresá la tarjeta que querés usar para los cobros mensuales.' : 'Ingresá una tarjeta de prueba de ONVO.' }} ONVO verificará la tarjeta. El primer cobro de la suscripción se intentará en la fecha indicada.</p>
       </div>
       <article class="billing-card payment-card">
         <form (submit)="confirmSchedule($event, scheduleForm)" #scheduleForm [attr.aria-busy]="busy()" autocomplete="on">

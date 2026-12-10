@@ -7,6 +7,7 @@ import { CoachBillingService, BillingSimulationScenario } from '../../../core/da
 import {
   CoachBillingSnapshot,
   billingState,
+  canEnrollOnvoSchedule,
   checkoutCallbackAction,
   formatBillingInterval,
   formatBillingPrice,
@@ -198,13 +199,11 @@ export class CoachBillingComponent implements OnInit {
 
   get schedule(): CoachBillingSnapshot['schedule'] {
     const data = this.snapshot();
-    return data?.mode === 'onvo_test' ? data.schedule : null;
+    return data?.configured && data.mode !== 'simulator' ? data.schedule : null;
   }
 
   get canScheduleSubscription(): boolean {
-    const data = this.snapshot();
-    return data?.mode === 'onvo_test' && data.configured && !!data.scheduledStartDate && !!data.plan.id
-      && this.state() === 'legacy' && !this.schedule && !this.scheduleNeedsRefresh();
+    return canEnrollOnvoSchedule(this.snapshot()) && !this.scheduleNeedsRefresh();
   }
 
   get canCancelSchedule(): boolean {
@@ -270,25 +269,23 @@ export class CoachBillingComponent implements OnInit {
   async confirmSchedule(event: SubmitEvent, form: HTMLFormElement): Promise<void> {
     event.preventDefault();
     const data = this.snapshot();
-    const startDate = data?.scheduledStartDate;
-    const priceId = data?.plan.id;
     if (this.busy() || this.view() !== 'schedule' || !this.canScheduleSubscription
-      || !data || !data.scheduleCustomerId || !startDate || !priceId) return;
+      || !data?.scheduleCustomerId) return;
     this.busy.set(true);
     this.cardError.set('');
     this.error.set('');
     try {
       let paymentMethodId: string;
       try {
-        paymentMethodId = await this.billing.tokenizeTestCard(form, data, data.scheduleCustomerId, this.profile);
+        paymentMethodId = await this.billing.tokenizeScheduleCard(form, data, this.profile);
       } catch {
-        this.cardError.set('ONVO no pudo guardar la tarjeta. Revisá los datos o probá con otra tarjeta de prueba.');
+        this.cardError.set('ONVO no pudo guardar la tarjeta. Revisá los datos o usá otra tarjeta.');
         return;
       } finally {
         form.reset();
       }
 
-      const updated = await this.billing.scheduleSubscription(paymentMethodId, startDate, priceId);
+      const updated = await this.billing.scheduleSubscription(paymentMethodId, data);
       this.snapshot.set(updated);
       this.view.set('overview');
       if (this.schedule?.status === 'not_started') this.notice.set('Tu primer cobro quedó programado.');
@@ -359,7 +356,7 @@ export class CoachBillingComponent implements OnInit {
     if (code === 'schedule_details_changed' || code === 'schedule_not_eligible') {
       this.error.set('La fecha, el precio o tu acceso cambiaron. Revisá las opciones actualizadas en Facturación.');
     } else if (code === 'payment_method_not_owned') {
-      this.error.set('ONVO no pudo verificar la tarjeta para tu cuenta. Podés intentar con otra tarjeta de prueba.');
+      this.error.set('ONVO no pudo verificar la tarjeta para tu cuenta. Podés intentar con otra tarjeta.');
     } else {
       this.error.set('No pudimos confirmar el cambio. Revisá el estado actualizado en Facturación.');
     }

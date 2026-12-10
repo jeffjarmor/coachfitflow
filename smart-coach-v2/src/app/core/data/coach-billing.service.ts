@@ -4,6 +4,7 @@ import { environment } from '../../../environments/environment';
 import {
   CoachBillingSnapshot,
   billingClientMode,
+  canEnrollOnvoSchedule,
   getOnvoBillingCheckout,
   matchesOnvoPublishableKey
 } from './coach-billing.models';
@@ -55,17 +56,22 @@ export class CoachBillingService {
   }
 
   async prepareSchedule(): Promise<CoachBillingSnapshot> {
-    this.assertLocalSupabase();
+    this.assertScheduleEnvironment();
     return this.request('prepare-schedule');
   }
 
-  async scheduleSubscription(paymentMethodId: string, startDate: string, priceId: string): Promise<CoachBillingSnapshot> {
-    this.assertLocalSupabase();
-    return this.request('schedule-subscription', { paymentMethodId, startDate, priceId });
+  async scheduleSubscription(paymentMethodId: string, snapshot: CoachBillingSnapshot): Promise<CoachBillingSnapshot> {
+    const expectedMode = this.assertScheduleEnvironment();
+    const { mode, scheduledStartDate: startDate, plan: { id: priceId, amount, currency } } = snapshot;
+    if (mode !== expectedMode || !startDate || !priceId || !currency || amount === null || !canEnrollOnvoSchedule(snapshot)) {
+      throw new Error('Revisá la fecha y el monto antes de programar el cobro.');
+    }
+    const confirmedAmount: Record<string, string> = mode === 'onvo_live' ? { amount: String(amount), currency } : {};
+    return this.request('schedule-subscription', { paymentMethodId, startDate, priceId, ...confirmedAmount });
   }
 
   async cancelSchedule(): Promise<CoachBillingSnapshot> {
-    this.assertLocalSupabase();
+    this.assertScheduleEnvironment();
     return this.request('cancel-schedule');
   }
 
@@ -82,12 +88,24 @@ export class CoachBillingService {
 
   async tokenizeTestCard(form: HTMLFormElement, snapshot: CoachBillingSnapshot, customerId: string | null | undefined, cardholder: BillingCardholder): Promise<string> {
     this.assertLocalSupabase();
-    if (snapshot.mode !== 'onvo_test' || !snapshot.configured) {
-      throw new Error('Card registration is available after ONVO test billing is configured.');
+    if (snapshot.mode !== 'onvo_test') {
+      throw new Error('El cambio de tarjeta de prueba requiere ONVO Test.');
     }
+    return this.registerOnvoCard(form, snapshot, customerId, cardholder);
+  }
+
+  async tokenizeScheduleCard(form: HTMLFormElement, snapshot: CoachBillingSnapshot, cardholder: BillingCardholder): Promise<string> {
+    const expectedMode = this.assertScheduleEnvironment();
+    if (snapshot.mode !== expectedMode || !canEnrollOnvoSchedule(snapshot)) {
+      throw new Error('La cuenta no puede programar una suscripción en este momento.');
+    }
+    return this.registerOnvoCard(form, snapshot, snapshot.scheduleCustomerId, cardholder);
+  }
+
+  private async registerOnvoCard(form: HTMLFormElement, snapshot: CoachBillingSnapshot, customerId: string | null | undefined, cardholder: BillingCardholder): Promise<string> {
     const publicKey = snapshot.publicKey;
-    if (!matchesOnvoPublishableKey('onvo_test', publicKey) || !customerId) {
-      throw new Error('ONVO test billing is not ready to save a card.');
+    if (snapshot.mode === 'simulator' || !snapshot.configured || !customerId || !matchesOnvoPublishableKey(snapshot.mode, publicKey)) {
+      throw new Error('ONVO no está listo para guardar la tarjeta.');
     }
 
     const values = new FormData(form);
@@ -132,7 +150,9 @@ export class CoachBillingService {
     } catch {
       throw new Error('ONVO returned an incomplete card response. Try again.');
     }
-    if (!method.id || method.customerId !== customerId || method.status !== 'active' || !['test', 'onvo_test'].includes(method.mode || '')) {
+    const providerMode = snapshot.mode === 'onvo_live' ? 'live' : 'test';
+    if (!method.id || method.customerId !== customerId || method.status !== 'active' ||
+      (method.mode !== providerMode && method.mode !== snapshot.mode)) {
       throw new Error('ONVO could not verify this card for the current customer. Try another card.');
     }
     return method.id;
@@ -164,6 +184,12 @@ export class CoachBillingService {
     if (this.mode !== 'local') {
       throw new Error('Local billing tests are only available with the local development database.');
     }
+  }
+
+  private assertScheduleEnvironment(): 'onvo_test' | 'onvo_live' {
+    if (this.mode === 'local') return 'onvo_test';
+    if (this.mode === 'live' && window.location.protocol === 'https:') return 'onvo_live';
+    throw new Error('La programación de cobros no está disponible en este entorno.');
   }
 
   private async friendlyError(error: unknown): Promise<Error> {

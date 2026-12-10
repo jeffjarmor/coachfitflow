@@ -32,6 +32,176 @@ const catalogPrice = {
   currency: "USD",
   recurring: { interval: "month", intervalCount: 1 },
 };
+
+const manualCoach = { ...owner, coachPlan: "paid", nextPlanPaymentDate: "2099-12-30" };
+const scheduleEnvironment = {
+  ...liveEnvironment,
+  COACH_BILLING_LIVE_SCHEDULES_ENABLED: "true",
+  ONVO_SUBSCRIPTION_WEBHOOK_SIGNING_SECRET: "schedule-signing-fixture",
+  ONVO_SUBSCRIPTION_WEBHOOK_ACCOUNT_ID: "merchant-live",
+};
+const scheduleRequest = {
+  action: "schedule-subscription" as const,
+  paymentMethodId: "pm-live",
+  startDate: "2099-12-31",
+  priceId: catalogPrice.id,
+  amount: catalogPrice.unitAmount,
+  currency: catalogPrice.currency,
+};
+
+Deno.test("new live schedules require the explicit pilot flag, invitation and signed webhook", async () => {
+  const restrictions = [
+    { COACH_BILLING_LIVE_SCHEDULES_ENABLED: "false" },
+    { COACH_BILLING_LIVE_COACH_IDS: "" },
+    { ONVO_SUBSCRIPTION_WEBHOOK_SIGNING_SECRET: "" },
+  ];
+  for (const override of restrictions) {
+    const runtime = createRuntimeDependencies({ ...scheduleEnvironment, ...override }, () => {
+      throw new Error("Ineligible enrollments must not access the network");
+    });
+    await assertRejects(() => runtime.prepareSchedule!(manualCoach), billingFailure("schedule_not_available"));
+    await assertRejects(() => runtime.scheduleSubscription!(manualCoach, scheduleRequest), billingFailure("schedule_not_available"));
+  }
+});
+
+Deno.test("live scheduling checks consent and ownership, stays idempotent, and supports cancellation while paused", async () => {
+  let account: Record<string, unknown> | null = null;
+  let remoteSchedule: Record<string, unknown> | null = null;
+  let providerPosts = 0;
+  let foreignMethod = true;
+  const fakeFetch: typeof fetch = async (input, options) => {
+    const url = new URL(String(input));
+    const path = url.pathname;
+    const payload = options?.body ? JSON.parse(String(options.body)) : null;
+    if (path.endsWith("/rpc/claim_coach_billing_operation")) return Response.json("lock");
+    if (path.endsWith("/rpc/release_coach_billing_operation")) return Response.json(true);
+    if (path.endsWith("/coach_billing_accounts")) {
+      if (options?.method === "POST") {
+        account = { ...account, ...payload };
+        return new Response(null, { status: 201 });
+      }
+      return Response.json(account ? [account] : []);
+    }
+    if (path.endsWith("/coach_billing_invoices")) return Response.json([]);
+    if (path === "/v1/prices/price-pro") return Response.json(catalogPrice);
+    if (path === "/v1/customers") {
+      assertEquals(payload, { email: manualCoach.email, name: manualCoach.name });
+      return Response.json({ id: "cus-live", mode: "live", accountId: "merchant-live" });
+    }
+    if (path === "/v1/payment-methods/pm-live") return Response.json({
+      id: "pm-live", mode: "live", accountId: "merchant-live", type: "card", status: "active",
+      customerId: foreignMethod ? "cus-other" : "cus-live",
+    });
+    if (path === "/v1/subscription-schedules" && options?.method === "POST") {
+      providerPosts++;
+      assertEquals(payload.customerId, "cus-live");
+      assertEquals(payload.defaultPaymentMethodId, "pm-live");
+      assertEquals(payload.phases[0], { startDate: "2099-12-31T06:00:00.000Z", items: [{ priceId: "price-pro", quantity: 1 }] });
+      assertEquals(new Headers(options.headers).get("idempotency-key"), payload.metadata.zummithScheduleRequest);
+      remoteSchedule = { ...payload, id: "schedule-live", mode: "live", accountId: "merchant-live", status: "not_started", subscriptionId: null, startDate: payload.phases[0].startDate };
+      return Response.json(remoteSchedule);
+    }
+    if (path === "/v1/subscription-schedules/schedule-live") return Response.json(remoteSchedule);
+    if (path === "/v1/subscription-schedules/schedule-live/cancel") {
+      remoteSchedule = { ...remoteSchedule, status: "canceled" };
+      return Response.json(remoteSchedule);
+    }
+    throw new Error(`Unexpected request ${options?.method} ${path}`);
+  };
+  const runtime = createRuntimeDependencies(scheduleEnvironment, fakeFetch);
+  const prepared = await runtime.prepareSchedule!(manualCoach) as { canScheduleSubscription: boolean; scheduledStartDate: string; scheduleCustomerId: string };
+  assertEquals(prepared.canScheduleSubscription, true);
+  assertEquals(prepared.scheduledStartDate, scheduleRequest.startDate);
+  assertEquals(prepared.scheduleCustomerId, "cus-live");
+  await assertRejects(() => runtime.scheduleSubscription!(manualCoach, { ...scheduleRequest, amount: undefined }), billingFailure("schedule_details_changed"));
+  await assertRejects(() => runtime.scheduleSubscription!(manualCoach, { ...scheduleRequest, currency: "CRC" }), billingFailure("schedule_details_changed"));
+  await assertRejects(() => runtime.scheduleSubscription!(manualCoach, scheduleRequest), billingFailure("payment_method_not_owned"));
+  foreignMethod = false;
+  const expected = { status: "not_started", startDate: scheduleRequest.startDate };
+  const first = await runtime.scheduleSubscription!(manualCoach, scheduleRequest) as { schedule: unknown; subscription: unknown };
+  assertEquals(first.schedule, expected);
+  assertEquals(first.subscription, null);
+  assertEquals((await runtime.scheduleSubscription!(manualCoach, scheduleRequest) as { schedule: unknown }).schedule, expected);
+  assertEquals(providerPosts, 1);
+
+  const paused = createRuntimeDependencies({ ...scheduleEnvironment, COACH_BILLING_LIVE_SCHEDULES_ENABLED: "false", COACH_BILLING_LIVE_COACH_IDS: "" }, fakeFetch);
+  const visible = await paused.status(manualCoach) as { schedule: unknown; canScheduleSubscription?: boolean };
+  assertEquals(visible.schedule, expected);
+  assertEquals(visible.canScheduleSubscription, undefined);
+  await paused.cancelSchedule!(manualCoach);
+  assertEquals((account as Record<string, unknown> | null)?.onvo_schedule_id, null);
+  assertEquals(providerPosts, 1);
+});
+
+Deno.test("live activation while paused reconciles the approved amount and retries until the paid invoice can be recorded", async () => {
+  const activePeriodStart = "2099-12-31T06:00:00.000Z";
+  const activePeriodEnd = "2100-01-31T06:00:00.000Z";
+  const scheduleId = "schedule-live";
+  const environment = { ...scheduleEnvironment, COACH_BILLING_LIVE_SCHEDULES_ENABLED: "false", COACH_BILLING_LIVE_COACH_IDS: "" };
+  let account: Record<string, unknown> = {
+    coach_id: manualCoach.id, mode: "onvo_live", customer_id: "cus-live", subscription_id: null,
+    onvo_schedule_id: scheduleId, onvo_schedule_request_id: "request-live", onvo_schedule_start_at: activePeriodStart,
+    onvo_schedule_payment_method_id: "pm-live", plan_amount: 1815, plan_currency: "USD", plan_price_id: "price-pro",
+  };
+  const remote = {
+    ...subscription, status: "active", paymentMethodId: "pm-live", currentPeriodStart: activePeriodStart, currentPeriodEnd: activePeriodEnd,
+    metadata: { onvoSubscriptionScheduleId: scheduleId },
+  };
+  let paidAmount = 1820;
+  const invoice = () => ({ ...paidInvoice, periodStart: activePeriodStart, periodEnd: activePeriodEnd, total: paidAmount });
+  const intent = () => ({ ...paymentIntent, amount: paidAmount, receivedAmount: paidAmount });
+  let released = false;
+  const paidWrites: number[] = [];
+  const runtime = createRuntimeDependencies(environment, async (input, options) => {
+    const url = new URL(String(input));
+    const path = url.pathname;
+    const payload = options?.body ? JSON.parse(String(options.body)) : null;
+    if (path.endsWith("/rpc/claim_coach_billing_operation")) return Response.json("lock");
+    if (path.endsWith("/rpc/release_coach_billing_operation")) return Response.json(true);
+    if (path.endsWith("/coach_billing_events")) return Response.json([]);
+    if (path.endsWith("/coach_billing_accounts")) {
+      if (options?.method === "POST") {
+        account = { ...account, ...payload };
+        return new Response(null, { status: 201 });
+      }
+      return Response.json(url.searchParams.has("subscription_id") && !account.subscription_id ? [] : [account]);
+    }
+    if (path.endsWith("/rpc/record_coach_billing_invoice")) {
+      if (payload.p_status === "paid") {
+        paidWrites.push(payload.p_amount);
+        account.paid_through = "2100-01-31";
+      }
+      return Response.json(true);
+    }
+    if (path === `/v1/subscription-schedules/${scheduleId}/release`) released = true;
+    if (path.startsWith(`/v1/subscription-schedules/${scheduleId}`)) return Response.json({
+      id: scheduleId, mode: "live", customerId: "cus-live", defaultPaymentMethodId: "pm-live", startDate: activePeriodStart,
+      metadata: { zummithScheduleRequest: "request-live" }, phases: [{ items: remote.items }],
+      status: released ? "released" : "active", subscriptionId: released ? null : remote.id,
+    });
+    if (path === "/v1/subscriptions/sub-live") return Response.json(remote);
+    if (path === "/v1/invoices") return Response.json({ data: [invoice()] });
+    if (path === "/v1/invoices/invoice-live") return Response.json(invoice());
+    if (path === "/v1/payment-intents/intent-live") return Response.json(intent());
+    if (path === "/v1/payment-methods/pm-live") return Response.json({ id: "pm-live", mode: "live", customerId: "cus-live", status: "active" });
+    throw new Error(`Unexpected request ${options?.method} ${path}`);
+  });
+  const identity = { mode: "live" as const, accountId: "merchant-live", createdAt: activePeriodStart };
+  await assertRejects(() => runtime.receiveSignedWebhook({ ...identity, id: "evt-renewal", type: "subscription_renewal.succeeded",
+    data: { invoiceId: "invoice-live", paymentIntentId: "intent-live", subscriptionId: remote.id } }),
+  billingFailure("subscription_not_available"));
+  const activation = { ...identity, id: "evt-activation", type: "subscription_schedule.activated" as const,
+    data: { id: scheduleId, customerId: "cus-live", subscriptionId: remote.id } };
+  await assertRejects(() => runtime.receiveSignedWebhook(activation), billingFailure("onvo_payment_mismatch"));
+  assertEquals(paidWrites, []);
+  assertEquals(account.onvo_schedule_id, scheduleId);
+  paidAmount = 1815;
+  assertEquals(await runtime.receiveSignedWebhook(activation), { received: true, reconciled: true });
+  assertEquals(await runtime.receiveSignedWebhook(activation), { received: true, ignored: true });
+  assertEquals(account.onvo_schedule_id, null);
+  assertEquals(account.subscription_id, remote.id);
+  assertEquals(paidWrites, [1815]);
+});
 const subscription = {
   id: "sub-live",
   mode: "live",

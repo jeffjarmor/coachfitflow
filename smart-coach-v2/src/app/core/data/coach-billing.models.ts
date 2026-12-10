@@ -67,6 +67,7 @@ export interface CoachBillingSnapshot {
   mode: BillingMode;
   configured: boolean;
   canSubscribe?: boolean;
+  canScheduleSubscription?: boolean;
   scheduledStartDate?: string;
   schedule?: { status: 'not_started' | 'activating' | 'error' | 'pending'; startDate: string } | null;
   scheduleCustomerId?: string | null;
@@ -173,6 +174,16 @@ export function billingClientMode(config: BillingEnvironment): 'local' | 'live' 
 export function matchesOnvoPublishableKey(mode: OnvoBillingMode, key: unknown): key is string {
   const prefix = `${mode}_publishable_key_`;
   return typeof key === 'string' && key.startsWith(prefix) && key.length > prefix.length && !/\s/.test(key);
+}
+
+export function canEnrollOnvoSchedule(snapshot: CoachBillingSnapshot | null): boolean {
+  return !!snapshot?.configured && snapshot.mode !== 'simulator'
+    && snapshot.canScheduleSubscription === true && !snapshot.schedule && !snapshot.subscription
+    && matchesOnvoPublishableKey(snapshot.mode, snapshot.publicKey)
+    && !!snapshot.scheduledStartDate && /^\d{4}-\d{2}-\d{2}$/.test(snapshot.scheduledStartDate) && !!snapshot.plan.id
+    && Number.isSafeInteger(snapshot.plan.amount) && Number(snapshot.plan.amount) > 0
+    && !!snapshot.plan.currency && /^[A-Z]{3}$/.test(snapshot.plan.currency)
+    && snapshot.plan.interval === 'month' && snapshot.plan.intervalCount === 1;
 }
 
 export function isOnvoPaymentPendingVerification(snapshot: CoachBillingSnapshot | null): boolean {
