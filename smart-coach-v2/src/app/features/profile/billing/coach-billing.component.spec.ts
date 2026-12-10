@@ -67,7 +67,7 @@ describe('CoachBillingComponent', () => {
       await component.prepareSchedule();
       fixture.detectChanges();
       expect(panel.textContent).toContain('31 de diciembre de 2099');
-      expect(panel.textContent).toContain('Hoy no se hará ningún cobro');
+      expect(panel.textContent).toContain('El primer cobro de la suscripción se intentará en la fecha indicada.');
       expect(panel.textContent).toContain('por mes');
       expect(panel.textContent).toMatch(/18[,.]15/);
       expect(panel.textContent?.includes('tarjeta de prueba')).toBe(mode === 'onvo_test');
