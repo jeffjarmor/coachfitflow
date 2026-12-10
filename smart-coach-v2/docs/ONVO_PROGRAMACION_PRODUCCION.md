@@ -4,12 +4,13 @@ Esta publicación permite que una persona con Pro manual vigente autorice su sus
 
 ## 1. Preparar la publicación
 
-- Al integrar el PR en `main`, incluí `[skip netlify]` en el mensaje del commit de integración para publicar el frontend en el paso 3. Usá un checkout limpio de ese commit de `origin/main`. Registrá el commit, las versiones vigentes de las funciones y el ID del despliegue actual en Netlify. Confirmá que el proyecto Supabase sea `bzhqprxolseyxuuwodqs` y el sitio de Netlify sea el que sirve `zummith.com`. [Publicación en Netlify](PRODUCTION_DEPLOYMENT.md#netlify)
+- Usá un checkout limpio de `origin/main` que incluya el PR de programación Live. El commit de integración lleva `[skip netlify]` para publicar el frontend en el paso 3. Registrá el commit, las versiones vigentes de las funciones y el ID del despliegue actual en Netlify. Confirmá que el proyecto Supabase sea `bzhqprxolseyxuuwodqs` y el sitio de Netlify sea el que sirve `zummith.com`. [Publicación en Netlify](PRODUCTION_DEPLOYMENT.md#netlify)
 - Dejá `COACH_BILLING_LIVE_SCHEDULES_ENABLED=false` o sin definir durante la publicación. Conservá `COACH_BILLING_MODE=onvo_live`, `COACH_BILLING_LIVE_ENABLED=true`, las invitaciones actuales y los orígenes HTTPS autorizados. Las llaves privadas y el secreto de firma se administran en Supabase.
 
 ### Verificaciones completadas
 
 - Soporte de ONVO confirmó que `POST /v1/payment-methods` tokeniza y verifica la tarjeta. Los datos inválidos o un rechazo del emisor devuelven HTTP `400` y el método no se crea. La mensualidad de USD 18.15 se cobra a partir de la fecha programada. ONVO ofreció consultar si el emisor puede mostrar una retención o verificación temporal y qué importe y plazo tendría. El formulario informa la fecha del primer cobro de la suscripción. [Registro de métodos de pago en ONVO](https://docs.onvopay.com/api/crear-un-metodo-de-pago)
+- Zummith confirmó que 3DS no aplica al primer cobro programado de USD 18.15 con la configuración actual de su cuenta ONVO Live.
 - El 9 de diciembre de 2026 a las 12:32, hora de Costa Rica, ONVO Test envió `subscription_schedule.activated` al webhook firmado y recibió HTTP `200` en el primer intento. Zummith concilió la factura de prueba de USD 18.15 en Supabase local y extendió Pro hasta el 9 de enero de 2027 sin que la cuenta volviera a abrir la app. [Entrega de ONVO Test](https://onvopay.com/developers/webhook-endpoints/wh_y7sa7g1hkg5n1me263j6doe8/deliveries/whd_gcghr5qgj5tbf4xvymyj0x4o) · [Facturación local](BILLING_LOCAL.md#signed-subscription-webhook)
 
 ## 2. Aplicar las migraciones en Supabase
@@ -116,7 +117,7 @@ where schemaname = 'public'
 
 ## 4. Habilitar y verificar el piloto
 
-Antes de habilitar las altas, confirmá que ONVO tenga configurado el umbral de USD 20 para 3DS en la cuenta Live de Zummith y que aplique al primer cobro programado de USD 18.15. Verificá ese mismo importe y moneda en el precio Live de Pro.
+Antes de habilitar las altas, verificá que el precio Live de Pro siga siendo de USD 18.15 al mes.
 
 Confirmá que la cuenta del piloto esté incluida en `COACH_BILLING_LIVE_COACH_IDS`, que el flag de Live habitual siga activo y que `ONVO_SUBSCRIPTION_WEBHOOK_SIGNING_SECRET` y `ONVO_SUBSCRIPTION_WEBHOOK_ACCOUNT_ID` correspondan al endpoint firmado y a la cuenta Live correctos. La lista se comparte con el piloto de facturación actual. Conservá las invitaciones vigentes al agregar una cuenta autorizada. Cuando pasen estas verificaciones, habilitá las altas programadas.
 
