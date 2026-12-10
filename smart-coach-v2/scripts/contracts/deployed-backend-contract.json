@@ -3,7 +3,7 @@
   "metadataOnly": true,
   "target": "deployed-production",
   "projectId": "bzhqprxolseyxuuwodqs",
-  "reviewedAt": "2026-12-08",
+  "reviewedAt": "2026-12-09",
   "migrations": [
     {
       "version": "20260323211831",
@@ -288,6 +288,14 @@
     {
       "version": "20261208212611",
       "name": "close_coach_billing_withdrawal"
+    },
+    {
+      "version": "20261209164915",
+      "name": "schedule_onvo_test_subscription"
+    },
+    {
+      "version": "20261209180106",
+      "name": "enable_onvo_live_subscription_schedules"
     }
   ],
   "functions": [
